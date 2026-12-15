@@ -414,7 +414,9 @@ if (FAILED(hr)) {
 Returned resources are renderer-owned. Respect `callerMayTransition` and `callerMayWrite`, and do not cache raw resource pointers beyond the snapshot or lease lifetime.
 Use `GetUploadedSceneGpuResources` only for a non-leasing snapshot; use `AcquireUploadedSceneGpuResources` before recording external GPU work that references the returned resources. After submitting that external GPU work, signal `resources.leaseFence` with `resources.leaseFenceValue`.
 
-When `RenderSettings::collectProjectionHistograms` is enabled, render hooks can access the histogram data starting at `RenderHookStage::AfterPrepare`. Before that stage or when collection is disabled, `GpuFrameResources::visibleCounter` exposes only the pair count and visible splat count, and `GpuFrameResources::projectionActiveThreads` is invalid.
+Starting at `RenderHookStage::AfterPrepare`, `GpuFrameResources::visibleCounter` contains the number of attempted sort entries at byte offset 0 and the number written at byte offset 4. Both counts are `uint32_t`. Custom sort backends use the same layout in `SortDispatchContext::visibleCounter`. The pair count and visible splat count in `sortMeta` both use the number written.
+
+When `RenderSettings::collectProjectionHistograms` is enabled, render hooks can access the histogram data starting at `RenderHookStage::AfterPrepare`. Before that stage or when collection is disabled, `GpuFrameResources::visibleCounter` exposes only the two counts and `GpuFrameResources::projectionActiveThreads` is invalid.
 
 ## Convenience Wrappers
 

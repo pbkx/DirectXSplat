@@ -3332,7 +3332,76 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   writeTimestamp(kTimestampFrameBegin);
   writeTimestamp(kTimestampPrepareBegin);
 
+  auto uavBarrier = [](ID3D12Resource* resource) {
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.UAV.pResource = resource;
+    return barrier;
+  };
+  const D3D12_RESOURCE_BARRIER counterBarrier = uavBarrier(scratch->visibleCounterBuffer.Get());
+  auto resetCounters = [&]() {
+    Transition(commandList, scratch->sortKeysBuffer.Get(), scratch->sortKeysState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    scratch->sortKeysState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    Transition(commandList, scratch->sortValuesBuffer.Get(), scratch->sortValuesState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    scratch->sortValuesState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    Transition(commandList, scratch->visibleCounterBuffer.Get(), scratch->visibleCounterState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    scratch->visibleCounterState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    Transition(commandList, scratch->sortMetaBuffer.Get(), scratch->sortMetaState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    scratch->sortMetaState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    Transition(commandList, scratch->drawArgsBuffer.Get(), scratch->drawArgsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    scratch->drawArgsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+    commandList->SetComputeRootSignature(finalizeRootSignature_.Get());
+    commandList->SetPipelineState(collectHistograms ? resetWithHistogramsPso_.Get() : resetPso_.Get());
+    commandList->SetComputeRootUnorderedAccessView(0, scratch->visibleCounterBuffer->GetGPUVirtualAddress());
+    commandList->SetComputeRootUnorderedAccessView(1, scratch->drawArgsBuffer->GetGPUVirtualAddress());
+    commandList->Dispatch(1, 1, 1);
+    commandList->ResourceBarrier(1, &counterBarrier);
+  };
+
+  auto buildSortMeta = [&]() {
+    struct SortMetaConstantsCpu {
+      uint32_t sortCapacity;
+      uint32_t sortGroupSize;
+      uint32_t sortPassCount;
+      uint32_t oneSweepPartitionSize;
+      uint32_t oneSweepGlobalHistPartitionSize;
+      uint32_t indirectCommandStride;
+      uint32_t packGroupSize;
+      uint32_t sortPad;
+    } sortMetaConstants{scratch->sortPairCapacity, 512u, kOneSweepPassCount, oneSweep_->PartitionSize(),
+                        32768u, kOneSweepIndirectCommandStride, 256u, 0u};
+    commandList->SetComputeRootSignature(sortMetaRootSignature_.Get());
+    commandList->SetPipelineState(sortMetaPso_.Get());
+    commandList->SetComputeRoot32BitConstants(0, 8, &sortMetaConstants, 0);
+    commandList->SetComputeRootUnorderedAccessView(1, scratch->visibleCounterBuffer->GetGPUVirtualAddress());
+    commandList->SetComputeRootUnorderedAccessView(2, scratch->sortMetaBuffer->GetGPUVirtualAddress());
+    commandList->SetComputeRootUnorderedAccessView(3, scratch->sortKeysBuffer->GetGPUVirtualAddress());
+    commandList->SetComputeRootUnorderedAccessView(4, scratch->sortValuesBuffer->GetGPUVirtualAddress());
+    commandList->Dispatch(1, 1, 1);
+
+    // Publish both counts and the zero-pair sentinel before the prepare hook and sort.
+    const D3D12_RESOURCE_BARRIER barriers[] = {
+        counterBarrier,
+        uavBarrier(scratch->sortMetaBuffer.Get()),
+        uavBarrier(scratch->sortKeysBuffer.Get()),
+        uavBarrier(scratch->sortValuesBuffer.Get()),
+        uavBarrier(scratch->drawArgsBuffer.Get()),
+    };
+    commandList->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
+    histogramsReady = collectHistograms;
+  };
+
   if (runtime.sceneGaussianCount == 0) {
+    if (options != nullptr && options->hooks != nullptr) {
+      resetCounters();
+      buildSortMeta();
+    }
+    scratch->lastPairCount = 0;
+    scratch->lastVisibleCount = 0;
+    scratch->sortMetaCopyFence.Reset();
+    scratch->sortMetaCopyFenceValue = 0;
+    scratch->sortMetaCopyPending = false;
     scratch->lastGpuPrepareMs = 0.0f;
     scratch->lastGpuSortMs = 0.0f;
     scratch->lastGpuRasterMs = 0.0f;
@@ -3525,18 +3594,10 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
     return finish(Status::Error("uploaded scene prep resources are incomplete"));
   }
 
-  Transition(commandList, scratch->sortKeysBuffer.Get(), scratch->sortKeysState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  scratch->sortKeysState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   Transition(commandList, scratch->sortKeysTempBuffer.Get(), scratch->sortKeysTempState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   scratch->sortKeysTempState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  Transition(commandList, scratch->sortValuesBuffer.Get(), scratch->sortValuesState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  scratch->sortValuesState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   Transition(commandList, scratch->sortValuesTempBuffer.Get(), scratch->sortValuesTempState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   scratch->sortValuesTempState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  Transition(commandList, scratch->visibleCounterBuffer.Get(), scratch->visibleCounterState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  scratch->visibleCounterState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  Transition(commandList, scratch->sortMetaBuffer.Get(), scratch->sortMetaState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  scratch->sortMetaState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   Transition(commandList, scratch->oneSweepPassHistogramBuffer.Get(), scratch->oneSweepPassHistogramState,
              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   scratch->oneSweepPassHistogramState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -3547,21 +3608,8 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   scratch->oneSweepIndexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   Transition(commandList, scratch->oneSweepDispatchArgsBuffer.Get(), scratch->oneSweepDispatchArgsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   scratch->oneSweepDispatchArgsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  Transition(commandList, scratch->drawArgsBuffer.Get(), scratch->drawArgsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  scratch->drawArgsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  refreshFrameResources();
 
-  commandList->SetComputeRootSignature(finalizeRootSignature_.Get());
-  commandList->SetPipelineState(collectHistograms ? resetWithHistogramsPso_.Get() : resetPso_.Get());
-  commandList->SetComputeRootUnorderedAccessView(0, scratch->visibleCounterBuffer->GetGPUVirtualAddress());
-  commandList->SetComputeRootUnorderedAccessView(1, scratch->drawArgsBuffer->GetGPUVirtualAddress());
-  commandList->Dispatch(1, 1, 1);
-
-  D3D12_RESOURCE_BARRIER barrier{};
-  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  barrier.UAV.pResource = scratch->visibleCounterBuffer.Get();
-  commandList->ResourceBarrier(1, &barrier);
-
+  resetCounters();
   commandList->SetComputeRootSignature(prepRootSignature_.Get());
   commandList->SetPipelineState(collectHistograms ? prepWithHistogramsPso_.Get() : prepPso_.Get());
   commandList->SetComputeRootUnorderedAccessView(3, scratch->sortKeysBuffer->GetGPUVirtualAddress());
@@ -3575,48 +3623,21 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
     commandList->Dispatch(runtime.maxPrepareGroups, prepareDispatch.groupsY, prepareDispatch.groupsZ);
   }
 
-  barrier.UAV.pResource = scratch->visibleCounterBuffer.Get();
-  commandList->ResourceBarrier(1, &barrier);
-  barrier.UAV.pResource = scratch->sortKeysBuffer.Get();
-  commandList->ResourceBarrier(1, &barrier);
-  barrier.UAV.pResource = scratch->sortValuesBuffer.Get();
-  commandList->ResourceBarrier(1, &barrier);
-
-  struct SortMetaConstantsCpu {
-    uint32_t sortCapacity;
-    uint32_t sortGroupSize;
-    uint32_t sortPassCount;
-    uint32_t oneSweepPartitionSize;
-    uint32_t oneSweepGlobalHistPartitionSize;
-    uint32_t indirectCommandStride;
-    uint32_t packGroupSize;
-    uint32_t sortPad;
-  } sortMetaConstants{scratch->sortPairCapacity, 512u, kOneSweepPassCount, oneSweep_->PartitionSize(),
-                      32768u, kOneSweepIndirectCommandStride, 256u, 0u};
-  commandList->SetComputeRootSignature(sortMetaRootSignature_.Get());
-  commandList->SetPipelineState(sortMetaPso_.Get());
-  commandList->SetComputeRoot32BitConstants(0, 8, &sortMetaConstants, 0);
-  commandList->SetComputeRootUnorderedAccessView(1, scratch->visibleCounterBuffer->GetGPUVirtualAddress());
-  commandList->SetComputeRootUnorderedAccessView(2, scratch->sortMetaBuffer->GetGPUVirtualAddress());
-  commandList->SetComputeRootUnorderedAccessView(3, scratch->sortKeysBuffer->GetGPUVirtualAddress());
-  commandList->SetComputeRootUnorderedAccessView(4, scratch->sortValuesBuffer->GetGPUVirtualAddress());
-  commandList->Dispatch(1, 1, 1);
-  barrier.UAV.pResource = scratch->sortMetaBuffer.Get();
-  commandList->ResourceBarrier(1, &barrier);
+  commandList->ResourceBarrier(1, &counterBarrier);
+  buildSortMeta();
 
   commandList->SetComputeRootSignature(buildSortDispatchArgsRootSignature_.Get());
   commandList->SetPipelineState(buildSortDispatchArgsPso_.Get());
   commandList->SetComputeRootUnorderedAccessView(0, scratch->sortMetaBuffer->GetGPUVirtualAddress());
   commandList->SetComputeRootUnorderedAccessView(1, scratch->oneSweepDispatchArgsBuffer->GetGPUVirtualAddress());
   commandList->Dispatch(1, 1, 1);
-  barrier.UAV.pResource = scratch->oneSweepDispatchArgsBuffer.Get();
-  commandList->ResourceBarrier(1, &barrier);
+  const D3D12_RESOURCE_BARRIER dispatchArgsBarrier = uavBarrier(scratch->oneSweepDispatchArgsBuffer.Get());
+  commandList->ResourceBarrier(1, &dispatchArgsBarrier);
   Transition(commandList, scratch->oneSweepDispatchArgsBuffer.Get(), scratch->oneSweepDispatchArgsState,
              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
   scratch->oneSweepDispatchArgsState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 
   writeTimestamp(kTimestampPrepareEnd);
-  histogramsReady = collectHistograms;
   refreshFrameResources();
   if (options != nullptr && options->hooks != nullptr) {
     Status hookStatus = invokeStage(options->hooks->afterPrepare, RenderHookStage::AfterPrepare);
@@ -3804,16 +3825,14 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
     scratch->drawArgsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     Transition(commandList, scratch->sortMetaBuffer.Get(), scratch->sortMetaState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     scratch->sortMetaState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    barrier.UAV.pResource = scratch->visibleCounterBuffer.Get();
-    commandList->ResourceBarrier(1, &barrier);
     commandList->SetComputeRootSignature(finalizeRootSignature_.Get());
     commandList->SetPipelineState(finalizePso_.Get());
     commandList->SetComputeRootUnorderedAccessView(0, scratch->visibleCounterBuffer->GetGPUVirtualAddress());
     commandList->SetComputeRootUnorderedAccessView(1, scratch->drawArgsBuffer->GetGPUVirtualAddress());
     commandList->SetComputeRootUnorderedAccessView(2, scratch->sortMetaBuffer->GetGPUVirtualAddress());
     commandList->Dispatch(1, 1, 1);
-    barrier.UAV.pResource = scratch->drawArgsBuffer.Get();
-    commandList->ResourceBarrier(1, &barrier);
+    const D3D12_RESOURCE_BARRIER drawArgsBarrier = uavBarrier(scratch->drawArgsBuffer.Get());
+    commandList->ResourceBarrier(1, &drawArgsBarrier);
     sortMetaValid = true;
   }
 

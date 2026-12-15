@@ -4,6 +4,7 @@
 #include <Windows.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
@@ -11,8 +12,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <stdexcept>
 #include <sstream>
@@ -28,6 +31,7 @@
 #include "directxsplat/settings.h"
 #include "directxsplat/types.h"
 #include "directxsplat/vram_format.h"
+#include "renderer/RendererLimits.h"
 #include "renderer/raster/GaussianRasterPipeline.h"
 
 namespace directxsplat {
@@ -481,6 +485,151 @@ class RenderHarness {
   uint64_t fenceValue_ = 0;
   D3D12Context context_;
   Renderer renderer_;
+};
+
+struct SortCounts {
+  uint32_t attempted;
+  uint32_t committed;
+  uint32_t counterPad[2];
+  uint32_t pairCount;
+  uint32_t visibleCount;
+  uint32_t visibleBlocks;
+  uint32_t sortPassCount;
+  uint32_t sortCount;
+  uint32_t oneSweepPartitions;
+  uint32_t oneSweepGlobalHistPartitions;
+  uint32_t packDispatchCount;
+  uint32_t key;
+  uint32_t keyPad[3];
+  uint32_t value;
+};
+static_assert(offsetof(SortCounts, pairCount) == 16);
+static_assert(offsetof(SortCounts, key) == 48);
+static_assert(offsetof(SortCounts, value) == 64);
+
+struct SortCountSamples {
+  SortCounts afterPrepare;
+  SortCounts beforeSort;
+  SortCounts overflow;
+  SortCounts zeroCapacity;
+};
+
+class SortCountProbe final : public ISortBackend {
+ public:
+  void Initialize(ID3D12Device* device) {
+    const std::filesystem::path source = std::filesystem::path(DIRECTXSPLAT_TEST_ASSET_DIR) / "SortCounts.hlsl";
+    auto createPipeline = [&](const char* entry, ComPtr<ID3D12PipelineState>& pso) {
+      ComPtr<ID3DBlob> shader;
+      ComPtr<ID3DBlob> errors;
+      const HRESULT hr = D3DCompileFromFile(source.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, "cs_5_1",
+                                            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                                            shader.GetAddressOf(), errors.GetAddressOf());
+      REQUIRE_MESSAGE(SUCCEEDED(hr), (errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : entry));
+      if (root_ == nullptr) {
+        REQUIRE(SUCCEEDED(device->CreateRootSignature(0, shader->GetBufferPointer(), shader->GetBufferSize(),
+                                                       IID_PPV_ARGS(root_.GetAddressOf()))));
+      }
+      D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+      desc.pRootSignature = root_.Get();
+      desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+      REQUIRE(SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf()))));
+    };
+    createPipeline("CSCaptureSortCounts", capturePso_);
+    createPipeline("CSBuildSortMeta", sortMetaPso_);
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.CreationNodeMask = 1;
+    heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = sizeof(SortCounts);
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    REQUIRE(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                       nullptr, IID_PPV_ARGS(snapshot_.GetAddressOf()))));
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    desc.Width = sizeof(SortCountSamples);
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    REQUIRE(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                       nullptr, IID_PPV_ARGS(readback_.GetAddressOf()))));
+  }
+
+  void AfterPrepare(const RenderHookContext& context) {
+    Capture(context.commandList, context.resources->visibleCounter, context.resources->sortMeta,
+            offsetof(SortCountSamples, afterPrepare));
+  }
+
+  Status Sort(const SortDispatchContext& context, SortDispatchResult& result) override {
+    Capture(context.commandList, context.visibleCounter, context.sortMeta, offsetof(SortCountSamples, beforeSort));
+    capacity = context.sortEntryCapacity;
+    // The renderer allocates room for every splat. Run the same shader on a private copy with smaller capacities.
+    Rebuild(context.commandList, capacity - 1u, offsetof(SortCountSamples, overflow));
+    Rebuild(context.commandList, 0u, offsetof(SortCountSamples, zeroCapacity));
+    // All splats in the test scene have the same depth.
+    result.backend = SortBackend::Custom;
+    return Status::Ok();
+  }
+
+  SortCountSamples Readback() const {
+    SortCountSamples samples{};
+    void* mapped = nullptr;
+    REQUIRE(SUCCEEDED(readback_->Map(0, nullptr, &mapped)));
+    std::memcpy(&samples, mapped, sizeof(samples));
+    const D3D12_RANGE writtenRange{0, 0};
+    readback_->Unmap(0, &writtenRange);
+    return samples;
+  }
+
+  uint32_t capacity = 0;
+
+ private:
+  void Capture(ID3D12GraphicsCommandList* list, const GpuBufferView& counter, const GpuBufferView& meta, size_t offset) {
+    CHECK(counter.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    CHECK(meta.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->SetComputeRootSignature(root_.Get());
+    list->SetPipelineState(capturePso_.Get());
+    list->SetComputeRootUnorderedAccessView(1, counter.gpuVirtualAddress);
+    list->SetComputeRootUnorderedAccessView(2, meta.gpuVirtualAddress);
+    list->SetComputeRootUnorderedAccessView(3, snapshot_->GetGPUVirtualAddress());
+    list->Dispatch(1, 1, 1);
+    CopySnapshot(list, offset);
+  }
+
+  void Rebuild(ID3D12GraphicsCommandList* list, uint32_t limit, size_t offset) {
+    const uint32_t constants[8] = {limit, 512u, 4u, 7680u, 32768u, 28u, 256u, 0u};
+    const D3D12_GPU_VIRTUAL_ADDRESS address = snapshot_->GetGPUVirtualAddress();
+    list->SetPipelineState(sortMetaPso_.Get());
+    list->SetComputeRoot32BitConstants(0, 8, constants, 0);
+    list->SetComputeRootUnorderedAccessView(1, address);
+    list->SetComputeRootUnorderedAccessView(2, address + offsetof(SortCounts, pairCount));
+    list->SetComputeRootUnorderedAccessView(3, address + offsetof(SortCounts, key));
+    list->SetComputeRootUnorderedAccessView(4, address + offsetof(SortCounts, value));
+    list->Dispatch(1, 1, 1);
+    CopySnapshot(list, offset);
+  }
+
+  void CopySnapshot(ID3D12GraphicsCommandList* list, size_t offset) {
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = snapshot_.Get();
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &barrier);
+    list->CopyBufferRegion(readback_.Get(), offset, snapshot_.Get(), 0, sizeof(SortCounts));
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(1, &barrier);
+  }
+
+  ComPtr<ID3D12RootSignature> root_;
+  ComPtr<ID3D12PipelineState> capturePso_;
+  ComPtr<ID3D12PipelineState> sortMetaPso_;
+  ComPtr<ID3D12Resource> snapshot_;
+  ComPtr<ID3D12Resource> readback_;
 };
 
 Gaussian MakeGaussian(const Vec3& position, float r, float g, float b) {
@@ -949,6 +1098,91 @@ TEST_CASE("Renderer renders one uploaded scene across queued frames") {
   }
 
   REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
+}
+
+TEST_CASE("Renderer publishes attempted and committed counts before the prepare hook and custom sort") {
+  RenderHarness harness;
+  const Status init = harness.Initialize();
+  REQUIRE_MESSAGE(init.ok, init.message);
+
+  SortCountProbe probe;
+  probe.Initialize(harness.device());
+  RenderHooks hooks{};
+  hooks.afterPrepare = [&](const RenderHookContext& context) { probe.AfterPrepare(context); };
+  AdvancedRenderOptions options{};
+  options.hooks = &hooks;
+  options.sortBackend = &probe;
+
+  auto checkCounts = [](const SortCounts& counts, uint32_t attempted, uint32_t committed) {
+    CHECK(counts.attempted == attempted);
+    CHECK(counts.committed == committed);
+    CHECK(counts.pairCount == committed);
+    CHECK(counts.visibleCount == committed);
+    CHECK(counts.sortCount == std::max(committed, 1u));
+  };
+
+  constexpr uint32_t capacity = renderer_internal::kMinSortPairCapacity;
+  struct SceneCounts {
+    uint32_t total;
+    uint32_t visible;
+  };
+  const SceneCounts cases[] = {{capacity, capacity}, {capacity, 0u}, {capacity, 2u}, {0u, 0u}};
+  for (const auto& [total, visible] : cases) {
+    CAPTURE(total);
+    CAPTURE(visible);
+    Scene scene{};
+    GaussianSet set{};
+    for (uint32_t i = 0; i < total; ++i) {
+      Gaussian gaussian = MakeGaussian({i % 2u == 0u ? -0.2f : 0.2f, 0.0f, 2.5f}, 1.0f, 0.2f, 0.2f);
+      if (i >= visible) {
+        gaussian.opacity = -20.0f;
+      }
+      set.gaussians.push_back(gaussian);
+    }
+    if (total > 0u) {
+      scene.splatSets.push_back(std::move(set));
+    }
+    UploadedSceneHandle sceneHandle{};
+    REQUIRE(harness.renderer().CreateUploadedScene(scene, sceneHandle).ok);
+
+    for (bool histograms : {false, true}) {
+      CAPTURE(histograms);
+      const RenderFrameContext frameContext = harness.FrameContext();
+      RenderInput input = MakeRenderInput(64, 64);
+      input.frameIndex = frameContext.frameIndex;
+      input.settings.collectProjectionHistograms = histograms;
+      REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, frameContext).ok);
+      OffscreenFrame frame{};
+      REQUIRE(harness.CreateOffscreenFrame(64, 64, frame).ok);
+      REQUIRE(harness.ResetCommandList().ok);
+      RenderResult result{};
+      REQUIRE(harness.renderer().Render(harness.commandList(), frame.binding, sceneHandle, input, options, frameContext, result).ok);
+      harness.QueueColorReadback(frame);
+      REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+      REQUIRE_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
+      const SortCountSamples samples = probe.Readback();
+      checkCounts(samples.afterPrepare, visible, visible);
+      const std::vector<uint8_t> pixels = harness.ReadbackColor(frame);
+      REQUIRE_FALSE(pixels.empty());
+      CHECK((CountNonZeroPixels(pixels) > 0u) == (visible > 0u));
+      if (histograms) {
+        CHECK(result.stats.gaussiansVisible == visible);
+      }
+      if (total == 0u) {
+        CHECK(result.resources.visibleSplatCount == 0u);
+        CHECK(result.resources.drawInstanceCount == 0u);
+        continue;
+      }
+      CHECK(result.stats.sortBackend == SortBackend::Custom);
+      CHECK(probe.capacity == capacity);
+      checkCounts(samples.beforeSort, visible, visible);
+      checkCounts(samples.overflow, visible, std::min(visible, capacity - 1u));
+      checkCounts(samples.zeroCapacity, visible, 0u);
+      CHECK(samples.zeroCapacity.key == 0xFFFFFFFFu);
+      CHECK(samples.zeroCapacity.value == 0u);
+    }
+    REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
+  }
 }
 
 TEST_CASE("Renderer toggles projection histograms while preserving pixels, visible counts and GPU timing") {

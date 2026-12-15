@@ -43,7 +43,7 @@ TEST_CASE("RenderSettings defaults match UI defaults") {
   CHECK_FALSE(settings.collectProjectionHistograms);
 }
 
-TEST_CASE("Default projection shaders skip histogram barriers, atomics and resets") {
+TEST_CASE("Projection reserves each sort pair once and skips histogram work by default") {
   const std::filesystem::path root = std::filesystem::path(DIRECTXSPLAT_TEST_ASSET_DIR).parent_path().parent_path();
   const std::string compute =
       ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_compute.hlsl");
@@ -66,6 +66,8 @@ TEST_CASE("Default projection shaders skip histogram barriers, atomics and reset
 
   const D3D12_SHADER_DESC prepare = reflect("CSPrepare");
   const D3D12_SHADER_DESC prepareWithHistograms = reflect("CSPrepareWithHistograms");
+  CHECK(prepare.cInterlockedInstructions == 1u);
+  CHECK(reflect("CSBuildSortMeta").cInterlockedInstructions == 0u);
   CHECK(prepare.cBarrierInstructions == 0u);
   CHECK(prepareWithHistograms.cBarrierInstructions == 2u);
   CHECK(prepareWithHistograms.cInterlockedInstructions == prepare.cInterlockedInstructions + 3u);

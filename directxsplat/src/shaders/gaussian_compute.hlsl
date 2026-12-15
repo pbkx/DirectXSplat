@@ -455,9 +455,6 @@ void Prepare(uint3 groupId, uint3 groupThreadId, bool collectHistograms) {
   uint sortKey = EncodeDepthKey(viewDepth);
   gOutSortKeys[pairIndex] = sortKey;
   gOutSortValues[pairIndex] = idx;
-
-  uint visibleIndex;
-  gVisibleCounter.InterlockedAdd(4, 1, visibleIndex);
 }
 
 [numthreads(256, 1, 1)]
@@ -517,8 +514,10 @@ RWStructuredBuffer<uint> gSortMetaValues : register(u3);
 
 [numthreads(1, 1, 1)]
 void CSBuildSortMeta(uint3 tid : SV_DispatchThreadID) {
-  uint pairCount = min(gSortMetaVisibleCounter.Load(0), gSortCapacity);
-  uint visibleCount = gSortMetaVisibleCounter.Load(4);
+  // Each reservation below capacity writes exactly one sort pair.
+  uint attemptedCount = gSortMetaVisibleCounter.Load(0);
+  uint pairCount = min(attemptedCount, gSortCapacity);
+  gSortMetaVisibleCounter.Store(4, pairCount);
   uint sortCount = max(pairCount, 1u);
   uint visibleBlocks = (sortCount + (gSortGroupSize - 1u)) / max(gSortGroupSize, 1u);
   uint oneSweepPartitions = (sortCount + (max(gOneSweepPartitionSize, 1u) - 1u)) / max(gOneSweepPartitionSize, 1u);
@@ -529,7 +528,7 @@ void CSBuildSortMeta(uint3 tid : SV_DispatchThreadID) {
     gSortMetaValues[0] = 0u;
   }
   gSortMetaOut.Store(0, pairCount);
-  gSortMetaOut.Store(4, visibleCount);
+  gSortMetaOut.Store(4, pairCount);
   gSortMetaOut.Store(8, visibleBlocks);
   gSortMetaOut.Store(12, gSortPassCount);
   gSortMetaOut.Store(16, sortCount);

@@ -39,6 +39,7 @@ if(DIRECTXSPLAT_ENABLE_GPU_TESTS)
       ${PROJECT_SOURCE_DIR}/directxsplat/src
       ${PROJECT_SOURCE_DIR}/directxsplat/src/core
   )
+  target_compile_definitions(DirectXSplatRendererTests PRIVATE DIRECTXSPLAT_TEST_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   target_compile_features(DirectXSplatRendererTests PRIVATE cxx_std_20)
 
   if(COMMAND directxsplat_apply_project_warnings)
