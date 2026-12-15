@@ -304,12 +304,13 @@ uint EncodeDepthKey(float depth) {
   return ~sortableAscending;
 }
 
-[numthreads(256, 1, 1)]
-void CSPrepare(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
-  if (groupThreadId.x < kProjectionSubgroupCount) {
-    gPrepareSubgroupActiveThreads[groupThreadId.x] = 0u;
+void Prepare(uint3 groupId, uint3 groupThreadId, bool collectHistograms) {
+  if (collectHistograms) {
+    if (groupThreadId.x < kProjectionSubgroupCount) {
+      gPrepareSubgroupActiveThreads[groupThreadId.x] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
   }
-  GroupMemoryBarrierWithGroupSync();
 
   bool active = false;
   uint idx = 0u;
@@ -423,19 +424,21 @@ void CSPrepare(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadI
     }
   }
 
-  if (active) {
-    uint ignored;
-    uint alphaBin = min((uint)(saturate(projectedAlpha) * (float)kSplatAlphaHistogramBins), kSplatAlphaHistogramBins - 1u);
-    gVisibleCounter.InterlockedAdd(kSplatAlphaHistogramOffset + alphaBin * 4u, 1u, ignored);
-    InterlockedAdd(gPrepareSubgroupActiveThreads[groupThreadId.x / kProjectionSubgroupSize], 1u, ignored);
-  }
-  GroupMemoryBarrierWithGroupSync();
-  if (groupThreadId.x < kProjectionSubgroupCount) {
-    uint count = gPrepareSubgroupActiveThreads[groupThreadId.x];
-    if (count > 0u) {
-      uint bin = min(count - 1u, kProjectionThreadHistogramBins - 1u);
+  if (collectHistograms) {
+    if (active) {
       uint ignored;
-      gVisibleCounter.InterlockedAdd(kProjectionThreadHistogramOffset + bin * 4u, 1u, ignored);
+      uint alphaBin = min((uint)(saturate(projectedAlpha) * (float)kSplatAlphaHistogramBins), kSplatAlphaHistogramBins - 1u);
+      gVisibleCounter.InterlockedAdd(kSplatAlphaHistogramOffset + alphaBin * 4u, 1u, ignored);
+      InterlockedAdd(gPrepareSubgroupActiveThreads[groupThreadId.x / kProjectionSubgroupSize], 1u, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (groupThreadId.x < kProjectionSubgroupCount) {
+      uint count = gPrepareSubgroupActiveThreads[groupThreadId.x];
+      if (count > 0u) {
+        uint bin = min(count - 1u, kProjectionThreadHistogramBins - 1u);
+        uint ignored;
+        gVisibleCounter.InterlockedAdd(kProjectionThreadHistogramOffset + bin * 4u, 1u, ignored);
+      }
     }
   }
 
@@ -455,6 +458,16 @@ void CSPrepare(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadI
 
   uint visibleIndex;
   gVisibleCounter.InterlockedAdd(4, 1, visibleIndex);
+}
+
+[numthreads(256, 1, 1)]
+void CSPrepare(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+  Prepare(groupId, groupThreadId, false);
+}
+
+[numthreads(256, 1, 1)]
+void CSPrepareWithHistograms(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+  Prepare(groupId, groupThreadId, true);
 }
 
 struct SortMetaGpu {
@@ -557,10 +570,24 @@ void CSBuildOneSweepDispatchArgs(uint3 tid : SV_DispatchThreadID) {
 RWByteAddressBuffer gFinalizeVisibleCounter : register(u0);
 RWByteAddressBuffer gDrawArgs : register(u1);
 RWByteAddressBuffer gFinalizeSortMeta : register(u2);
-[numthreads(1, 1, 1)]
-void CSReset(uint3 tid : SV_DispatchThreadID) {
+
+void ResetCounters() {
   gFinalizeVisibleCounter.Store(0, 0);
   gFinalizeVisibleCounter.Store(4, 0);
+  gDrawArgs.Store(0, 0);
+  gDrawArgs.Store(4, 0);
+  gDrawArgs.Store(8, 0);
+  gDrawArgs.Store(12, 0);
+}
+
+[numthreads(1, 1, 1)]
+void CSReset(uint3 tid : SV_DispatchThreadID) {
+  ResetCounters();
+}
+
+[numthreads(1, 1, 1)]
+void CSResetWithHistograms(uint3 tid : SV_DispatchThreadID) {
+  ResetCounters();
   [unroll]
   for (uint alphaBin = 0u; alphaBin < kSplatAlphaHistogramBins; ++alphaBin) {
     gFinalizeVisibleCounter.Store(kSplatAlphaHistogramOffset + alphaBin * 4u, 0);
@@ -569,10 +596,6 @@ void CSReset(uint3 tid : SV_DispatchThreadID) {
   for (uint i = 0u; i < kProjectionThreadHistogramBins; ++i) {
     gFinalizeVisibleCounter.Store(kProjectionThreadHistogramOffset + i * 4u, 0);
   }
-  gDrawArgs.Store(0, 0);
-  gDrawArgs.Store(4, 0);
-  gDrawArgs.Store(8, 0);
-  gDrawArgs.Store(12, 0);
 }
 
 [numthreads(1, 1, 1)]

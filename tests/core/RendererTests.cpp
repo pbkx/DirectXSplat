@@ -951,6 +951,123 @@ TEST_CASE("Renderer renders one uploaded scene across queued frames") {
   REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
 }
 
+TEST_CASE("Renderer toggles projection histograms while preserving pixels, visible counts and GPU timing") {
+  RenderHarness harness;
+  const Status init = harness.Initialize();
+  REQUIRE_MESSAGE(init.ok, init.message);
+
+  Scene scene = MakeTinyScene();
+  scene.splatSets.front().gaussians[0].opacity = -1.0f;
+  scene.splatSets.front().gaussians[1].opacity = 8.0f;
+  UploadedSceneHandle sceneHandle{};
+  REQUIRE(harness.renderer().CreateUploadedScene(scene, sceneHandle).ok);
+
+  RenderInput input = MakeRenderInput(64, 64);
+  RenderResult result{};
+  RenderHooks hooks{};
+  hooks.beforePrepare = [](const RenderHookContext& context) {
+    CHECK_FALSE(context.resources->projectionActiveThreads.IsValid());
+    CHECK(context.resources->visibleCounter.sizeBytes == 2u * sizeof(uint32_t));
+  };
+  hooks.afterPrepare = [](const RenderHookContext& context) {
+    CHECK(context.resources->projectionActiveThreads.IsValid() == context.input->settings.collectProjectionHistograms);
+  };
+  AdvancedRenderOptions options{};
+  options.hooks = &hooks;
+  std::vector<uint8_t> reference;
+  bool previousEnabled = false;
+  for (bool enabled : {false, false, true, true, true, false, false, true, true}) {
+    const RenderFrameContext frameContext = harness.FrameContext();
+    CAPTURE(frameContext.frameIndex);
+    input.frameIndex = frameContext.frameIndex;
+    input.settings.collectProjectionHistograms = enabled;
+    REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, frameContext).ok);
+    OffscreenFrame frame{};
+    REQUIRE(harness.CreateOffscreenFrame(64, 64, frame).ok);
+    REQUIRE(harness.ResetCommandList().ok);
+    REQUIRE(harness.renderer().Render(harness.commandList(), frame.binding, sceneHandle, input, options, frameContext, result).ok);
+    harness.QueueColorReadback(frame);
+    REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+
+    const std::vector<uint8_t> pixels = harness.ReadbackColor(frame);
+    if (reference.empty()) {
+      REQUIRE(CountNonZeroPixels(pixels) > 0u);
+      reference = pixels;
+    } else {
+      CHECK(pixels == reference);
+      CHECK(result.stats.gaussiansVisible == 2u);
+      CHECK(result.stats.gpuMs > 0.0f);
+    }
+    CHECK(result.resources.projectionActiveThreads.IsValid() == enabled);
+    CHECK(result.resources.visibleCounter.state ==
+          (enabled ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    if (!enabled) {
+      CHECK(result.resources.visibleCounter.sizeBytes == 2u * sizeof(uint32_t));
+    }
+
+    HistogramData alpha{};
+    HistogramData threads{};
+    if (enabled && previousEnabled) {
+      // Both splats project in the same subgroup with sigmoid opacities near 0.27 and 1.
+      alpha.bins[13] = 1.0f;
+      alpha.bins[49] = 1.0f;
+      threads.bins[1] = 1.0f;
+    }
+    CHECK(result.stats.splatAlpha.bins == alpha.bins);
+    CHECK(result.stats.projectionActiveThreads.bins == threads.bins);
+    previousEnabled = enabled;
+  }
+  REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
+}
+
+TEST_CASE("Renderer drops pending projection histograms when a queued frame disables collection") {
+  RenderHarness harness;
+  const Status init = harness.Initialize();
+  REQUIRE_MESSAGE(init.ok, init.message);
+
+  UploadedSceneHandle sceneHandle{};
+  REQUIRE(harness.renderer().CreateUploadedScene(MakeTinyScene(), sceneHandle).ok);
+
+  // Record both frames before submitting either so they use separate residency instances.
+  std::array<OffscreenFrame, 2> frames{};
+  std::array<ComPtr<ID3D12CommandAllocator>, 2> allocators{};
+  std::array<ComPtr<ID3D12GraphicsCommandList>, 2> commandLists{};
+  std::array<RenderResult, 2> results{};
+  RenderInput input = MakeRenderInput(64, 64);
+  const uint64_t firstFenceValue = harness.FrameContext().submissionFenceValue;
+  for (size_t i = 0; i < frames.size(); ++i) {
+    RenderFrameContext frameContext = harness.FrameContext();
+    frameContext.frameIndex = i;
+    frameContext.submissionFenceValue = firstFenceValue + i;
+    input.frameIndex = i;
+    input.settings.collectProjectionHistograms = i == 0;
+    REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, frameContext).ok);
+    REQUIRE(harness.CreateOffscreenFrame(64, 64, frames[i]).ok);
+    REQUIRE(harness.CreateCommandList(allocators[i], commandLists[i]).ok);
+    REQUIRE(harness.renderer().Render(commandLists[i].Get(), frames[i].binding, sceneHandle, input, frameContext, results[i]).ok);
+  }
+  for (size_t i = 0; i < frames.size(); ++i) {
+    REQUIRE(harness.ExecuteCommandList(commandLists[i].Get(), results[i].submission.uploadSyncPoint, firstFenceValue + i).ok);
+  }
+  REQUIRE(harness.WaitForSubmittedWork().ok);
+
+  const RenderFrameContext frameContext = harness.FrameContext();
+  input.frameIndex = frameContext.frameIndex;
+  input.settings.collectProjectionHistograms = true;
+  REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, frameContext).ok);
+  OffscreenFrame frame{};
+  REQUIRE(harness.CreateOffscreenFrame(64, 64, frame).ok);
+  REQUIRE(harness.ResetCommandList().ok);
+  RenderResult result{};
+  REQUIRE(harness.renderer().Render(harness.commandList(), frame.binding, sceneHandle, input, frameContext, result).ok);
+  REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+  CHECK(result.stats.gaussiansVisible == 2u);
+  CHECK(result.stats.gpuMs > 0.0f);
+  CHECK(result.stats.splatAlpha.bins == HistogramData{}.bins);
+  CHECK(result.stats.projectionActiveThreads.bins == HistogramData{}.bins);
+  REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
+}
+
 TEST_CASE("Renderer prepares negative view-space Z residency") {
   RenderHarness harness;
   const Status init = harness.Initialize();

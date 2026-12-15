@@ -600,6 +600,7 @@ class Renderer::Impl {
     std::vector<std::shared_ptr<ResidencyInstanceRecord>> instances;
     VramFormatSettings vramFormat{};
     uint64_t version = 1;
+    uint64_t histogramsDisabledFenceValue = 0;
   };
 
   struct RenderOp {
@@ -2686,8 +2687,8 @@ class Renderer::Impl {
         AccumulateResidentStats(instance->residency, outResult.stats);
       }
       const uint64_t totalBeforeRaster = outResult.stats.gaussiansTotal;
-      Status rendered =
-          raster.Render(commandList, target, instance->rasterSceneId, sceneHandle, routed, outResult.stats, &options, &outResult, frameContext);
+      Status rendered = raster.Render(commandList, target, instance->rasterSceneId, sceneHandle, routed, outResult.stats,
+                                      &options, &outResult, frameContext, record->histogramsDisabledFenceValue);
       ReleaseResidencyInstance(instance, outResult.submission.submissionRequired ? frameContext : nullptr);
       outResult.stats.gaussiansTotal = totalBeforeRaster;
       outResult.stats.cpuMs =

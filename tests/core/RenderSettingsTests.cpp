@@ -1,5 +1,9 @@
 #include <doctest/doctest.h>
 
+#include <d3d12shader.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -36,6 +40,36 @@ TEST_CASE("RenderSettings defaults match UI defaults") {
   CHECK(settings.antialiasing);
   CHECK(settings.antialiasingStrength == doctest::Approx(1.0f));
   CHECK(settings.fastCulling);
+  CHECK_FALSE(settings.collectProjectionHistograms);
+}
+
+TEST_CASE("Default projection shaders skip histogram barriers, atomics and resets") {
+  const std::filesystem::path root = std::filesystem::path(DIRECTXSPLAT_TEST_ASSET_DIR).parent_path().parent_path();
+  const std::string compute =
+      ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_compute.hlsl");
+  REQUIRE_FALSE(compute.empty());
+
+  auto reflect = [&](const char* entry) {
+    CAPTURE(entry);
+    Microsoft::WRL::ComPtr<ID3DBlob> shader;
+    Microsoft::WRL::ComPtr<ID3DBlob> errors;
+    const HRESULT hr = D3DCompile(compute.data(), compute.size(), nullptr, nullptr, nullptr, entry, "cs_5_1",
+                                  D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                                  shader.GetAddressOf(), errors.GetAddressOf());
+    REQUIRE_MESSAGE(SUCCEEDED(hr), (errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : entry));
+    Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
+    REQUIRE(SUCCEEDED(D3DReflect(shader->GetBufferPointer(), shader->GetBufferSize(), IID_PPV_ARGS(reflection.GetAddressOf()))));
+    D3D12_SHADER_DESC desc{};
+    REQUIRE(SUCCEEDED(reflection->GetDesc(&desc)));
+    return desc;
+  };
+
+  const D3D12_SHADER_DESC prepare = reflect("CSPrepare");
+  const D3D12_SHADER_DESC prepareWithHistograms = reflect("CSPrepareWithHistograms");
+  CHECK(prepare.cBarrierInstructions == 0u);
+  CHECK(prepareWithHistograms.cBarrierInstructions == 2u);
+  CHECK(prepareWithHistograms.cInterlockedInstructions == prepare.cInterlockedInstructions + 3u);
+  CHECK(reflect("CSReset").cTextureStoreInstructions < reflect("CSResetWithHistograms").cTextureStoreInstructions);
 }
 
 TEST_CASE("Shaders expose render settings constants") {

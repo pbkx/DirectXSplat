@@ -250,6 +250,7 @@ Status Application::Run() {
     input.view = camera_.ViewMatrix();
     input.cameraPosition = camera_.State().position;
     input.settings = renderSettings_;
+    input.settings.collectProjectionHistograms = guiVisible_ && renderSettings_.collectProjectionHistograms;
     input.viewportWidth = d3d_.Width();
     input.viewportHeight = d3d_.Height();
     input.nearPlane = camera_.State().nearPlane;
@@ -714,9 +715,6 @@ void Application::UpdateGraphData(const Scene* activeScene) {
   (void)activeScene;
   PushGraphSample(graphData_.fps, smoothedFps_);
   PushGraphSample(graphData_.visible, VisiblePercentageSample(frameStats_));
-  graphData_.splatAlpha = BuildSplatAlphaHistogram(frameStats_, kSplatAlphaHistogramBins);
-  graphData_.projectionActiveThreads =
-      BuildProjectionActiveThreadsHistogram(frameStats_, kProjectionActiveThreadHistogramBins);
 }
 
 void Application::HandleDoubleClickFocus() {

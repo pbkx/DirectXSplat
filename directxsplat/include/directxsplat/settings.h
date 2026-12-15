@@ -63,6 +63,7 @@ struct RenderSettings {
   float maxAxisPixels = 256.0f;
   uint64_t splatBudget = 0;
   float lodHysteresis = 0.15f;
+  bool collectProjectionHistograms = false;
 };
 
 enum class StatisticsGraph {

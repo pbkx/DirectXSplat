@@ -539,8 +539,9 @@ void RenderStatisticsGraphs(const UiFrameData& frame) {
 
   RenderLineGraph(StatisticsGraph::Fps, graphs.fps);
   RenderLineGraph(StatisticsGraph::Visible, graphs.visible);
-  RenderHistogramGraph(StatisticsGraph::SplatAlphaHistogram, graphs.splatAlpha);
-  RenderHistogramGraph(StatisticsGraph::ProjectionActiveThreads, graphs.projectionActiveThreads);
+  RenderHistogramGraph(StatisticsGraph::SplatAlphaHistogram, frame.stats != nullptr ? frame.stats->splatAlpha : graphs.splatAlpha);
+  RenderHistogramGraph(StatisticsGraph::ProjectionActiveThreads,
+                       frame.stats != nullptr ? frame.stats->projectionActiveThreads : graphs.projectionActiveThreads);
 }
 
 void RenderGraphicSection(UiFrameData& frame) {
@@ -722,6 +723,7 @@ void RenderPinnedStatsWindow(const UiFrameData& frame) {
   const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
                                  ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoTitleBar |
                                  ImGuiWindowFlags_NoCollapse;
+  frame.settings->collectProjectionHistograms = false;
   if (ImGui::Begin("DirectXSplatStats", nullptr, flags)) {
     const uint64_t total = TotalSplats(frame);
     ImGui::TextUnformatted(FormatPinnedFps(frame.fps).c_str());
@@ -729,6 +731,7 @@ void RenderPinnedStatsWindow(const UiFrameData& frame) {
     ImGui::TextUnformatted(FormatPinnedSplats(total).c_str());
     ImGui::TextUnformatted(FormatPinnedVisible(VisibleSplats(frame), total).c_str());
     if (ImGui::CollapsingHeader(labels[4])) {
+      frame.settings->collectProjectionHistograms = true;
       RenderStatisticsGraphs(frame);
     }
   }

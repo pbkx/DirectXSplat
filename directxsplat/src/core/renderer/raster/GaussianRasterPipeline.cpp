@@ -34,15 +34,14 @@ constexpr uint32_t kOneSweepDigitCommandIndex = 3u;
 constexpr uint32_t kSortIndirectCommandCount = kOneSweepDigitCommandIndex + kOneSweepPassCount;
 constexpr uint32_t kSortStatsReadbackPeriod = 1;
 constexpr float kPackedMipFilterFraction = 0.18f;
-constexpr uint32_t kSplatAlphaHistogramBins = 50u;
-constexpr uint32_t kSplatAlphaHistogramOffset = 8u;
+constexpr uint32_t kVisibleCountBytes = 2u * sizeof(uint32_t);
+constexpr uint32_t kSplatAlphaHistogramOffset = kVisibleCountBytes;
 constexpr uint32_t kSplatAlphaHistogramBytes = kSplatAlphaHistogramBins * sizeof(uint32_t);
-constexpr uint32_t kProjectionActiveThreadBins = 64u;
 constexpr uint32_t kProjectionActiveThreadHistogramOffset = kSplatAlphaHistogramOffset + kSplatAlphaHistogramBytes;
-constexpr uint32_t kProjectionActiveThreadHistogramBytes = kProjectionActiveThreadBins * sizeof(uint32_t);
+constexpr uint32_t kProjectionActiveThreadHistogramBytes = kProjectionActiveThreadHistogramBins * sizeof(uint32_t);
 constexpr uint32_t kStatsHistogramBytes = kSplatAlphaHistogramBytes + kProjectionActiveThreadHistogramBytes;
 constexpr uint32_t kVisibleCounterBytes = kProjectionActiveThreadHistogramOffset + kProjectionActiveThreadHistogramBytes;
-constexpr size_t kRenderScratchRetiredResourceSlots = 16;
+constexpr size_t kRenderScratchRetiredResourceSlots = 15;
 constexpr uint64_t kScratchRetentionUses = 120;
 constexpr DWORD kFenceWaitPollMs = 50;
 
@@ -401,10 +400,12 @@ Status GaussianRasterPipeline::ShutdownInternal(bool deviceLostCleanup) {
   finalizeRootSignature_.Reset();
   rasterRootSignature_.Reset();
   prepPso_.Reset();
+  prepWithHistogramsPso_.Reset();
   fillSortTailPso_.Reset();
   sortMetaPso_.Reset();
   buildSortDispatchArgsPso_.Reset();
   resetPso_.Reset();
+  resetWithHistogramsPso_.Reset();
   finalizePso_.Reset();
   if (oneSweep_ != nullptr) {
     oneSweep_->Shutdown();
@@ -1094,8 +1095,6 @@ Status GaussianRasterPipeline::ReleaseRenderScratchResources(RenderScratch& scra
   if (!s.ok) return s;
   s = RetireResource(scratch.sortMetaReadback);
   if (!s.ok) return s;
-  s = RetireResource(scratch.projectionActiveThreadsReadback);
-  if (!s.ok) return s;
   s = RetireResource(scratch.drawArgsBuffer);
   if (!s.ok) return s;
   s = ReleaseUploadResource(scratch.prepConstantsUpload, scratch.prepConstantsMapped, scratch.prepConstantsCapacityBytes);
@@ -1118,8 +1117,6 @@ Status GaussianRasterPipeline::ReleaseRenderScratchResources(RenderScratch& scra
   scratch.lastVisibleCount = 0;
   scratch.lastVisibleBlocks = 0;
   scratch.lastSortPassCount = 0;
-  scratch.lastSplatAlphaBins = {};
-  scratch.lastProjectionActiveThreadBins = {};
   scratch.sortStatsFrame = 0;
   scratch.sortMetaCopyFrame = 0;
   scratch.sortMetaCopyFence.Reset();
@@ -2175,13 +2172,7 @@ Status GaussianRasterPipeline::EnsureRenderScratchBuffers(const UploadedSceneRun
   const size_t prepBytes = prepStrideBytes;
 
   if (scratch.sortMetaReadback == nullptr) {
-    Status s = CreateReadbackBuffer(sizeof(SortMetaGpu), scratch.sortMetaReadback);
-    if (!s.ok) {
-      return s;
-    }
-  }
-  if (scratch.projectionActiveThreadsReadback == nullptr) {
-    Status s = CreateReadbackBuffer(kStatsHistogramBytes, scratch.projectionActiveThreadsReadback);
+    Status s = CreateReadbackBuffer(sizeof(SortMetaGpu) + kStatsHistogramBytes, scratch.sortMetaReadback);
     if (!s.ok) {
       return s;
     }
@@ -2502,6 +2493,7 @@ GpuTextureView GaussianRasterPipeline::MakeTextureView(ID3D12Resource* resource,
 void GaussianRasterPipeline::PopulateFrameResources(const RenderTargetBinding& target,
                                                     const UploadedSceneRuntime& runtime,
                                                     const RenderScratch& scratch,
+                                                    bool histogramsReady,
                                                     D3D12_RESOURCE_STATES colorState,
                                                     D3D12_RESOURCE_STATES depthState,
                                                     D3D12_RESOURCE_STATES motionState,
@@ -2583,21 +2575,23 @@ void GaussianRasterPipeline::PopulateFrameResources(const RenderTargetBinding& t
                                                    false);
   out.visibleCounter = MakeBufferView(scratch.visibleCounterBuffer.Get(),
                                       scratch.visibleCounterState,
-                                      kVisibleCounterBytes,
+                                      histogramsReady ? kVisibleCounterBytes : kVisibleCountBytes,
                                       4u,
                                       GpuViewLifetime::CurrentRenderCall,
                                       GpuResourceAccess::ReadWrite,
                                       false,
                                       false);
-  out.projectionActiveThreads = MakeBufferView(scratch.visibleCounterBuffer.Get(),
-                                               scratch.visibleCounterState,
-                                               kProjectionActiveThreadHistogramOffset,
-                                               kProjectionActiveThreadHistogramBytes,
-                                               sizeof(uint32_t),
-                                               GpuViewLifetime::CurrentRenderCall,
-                                               GpuResourceAccess::ReadWrite,
-                                               false,
-                                               false);
+  if (histogramsReady) {
+    out.projectionActiveThreads = MakeBufferView(scratch.visibleCounterBuffer.Get(),
+                                                 scratch.visibleCounterState,
+                                                 kProjectionActiveThreadHistogramOffset,
+                                                 kProjectionActiveThreadHistogramBytes,
+                                                 sizeof(uint32_t),
+                                                 GpuViewLifetime::CurrentRenderCall,
+                                                 GpuResourceAccess::ReadWrite,
+                                                 false,
+                                                 false);
+  }
   out.drawArgs = MakeBufferView(scratch.drawArgsBuffer.Get(),
                                 scratch.drawArgsState,
                                 16u,
@@ -2922,13 +2916,18 @@ void GaussianRasterPipeline::Transition(ID3D12GraphicsCommandList* cmd, ID3D12Re
 
 Status GaussianRasterPipeline::CreatePipelines() {
   ComPtr<ID3DBlob> prepCs;
+  ComPtr<ID3DBlob> prepWithHistogramsCs;
   ComPtr<ID3DBlob> fillSortTailCs;
   ComPtr<ID3DBlob> sortMetaCs;
   ComPtr<ID3DBlob> buildSortDispatchArgsCs;
   ComPtr<ID3DBlob> resetCs;
+  ComPtr<ID3DBlob> resetWithHistogramsCs;
   ComPtr<ID3DBlob> finalizeCs;
   Status s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
                            embedded::kGaussianComputeShaderSize, "CSPrepare", "cs_5_1", prepCs);
+  if (!s.ok) return s;
+  s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
+                    embedded::kGaussianComputeShaderSize, "CSPrepareWithHistograms", "cs_5_1", prepWithHistogramsCs);
   if (!s.ok) return s;
   s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
                     embedded::kGaussianComputeShaderSize, "CSFillSortTail", "cs_5_1", fillSortTailCs);
@@ -2941,6 +2940,9 @@ Status GaussianRasterPipeline::CreatePipelines() {
   if (!s.ok) return s;
   s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
                     embedded::kGaussianComputeShaderSize, "CSReset", "cs_5_1", resetCs);
+  if (!s.ok) return s;
+  s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
+                    embedded::kGaussianComputeShaderSize, "CSResetWithHistograms", "cs_5_1", resetWithHistogramsCs);
   if (!s.ok) return s;
   s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
                     embedded::kGaussianComputeShaderSize, "CSFinalizeDrawArgs", "cs_5_1", finalizeCs);
@@ -3102,6 +3104,8 @@ Status GaussianRasterPipeline::CreatePipelines() {
 
   s = createComputePso(prepRootSignature_.Get(), prepCs.Get(), prepPso_, "prepare");
   if (!s.ok) return s;
+  s = createComputePso(prepRootSignature_.Get(), prepWithHistogramsCs.Get(), prepWithHistogramsPso_, "prepare with histograms");
+  if (!s.ok) return s;
   s = createComputePso(fillSortTailRootSignature_.Get(), fillSortTailCs.Get(), fillSortTailPso_, "fill sort tail");
   if (!s.ok) return s;
   s = createComputePso(sortMetaRootSignature_.Get(), sortMetaCs.Get(), sortMetaPso_, "sort meta");
@@ -3110,6 +3114,8 @@ Status GaussianRasterPipeline::CreatePipelines() {
                        "build sort dispatch args");
   if (!s.ok) return s;
   s = createComputePso(finalizeRootSignature_.Get(), resetCs.Get(), resetPso_, "reset");
+  if (!s.ok) return s;
+  s = createComputePso(finalizeRootSignature_.Get(), resetWithHistogramsCs.Get(), resetWithHistogramsPso_, "reset with histograms");
   if (!s.ok) return s;
   s = createComputePso(finalizeRootSignature_.Get(), finalizeCs.Get(), finalizePso_, "finalize");
   if (!s.ok) return s;
@@ -3145,7 +3151,8 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
                                       FrameStats& stats,
                                       const AdvancedRenderOptions* options,
                                       RenderResult* outResult,
-                                      const RenderFrameContext* frameContext) {
+                                      const RenderFrameContext* frameContext,
+                                      uint64_t& histogramsDisabledFenceValue) {
   if (outResult != nullptr) {
     *outResult = {};
   }
@@ -3173,9 +3180,19 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   if (runtimePtr == nullptr) {
     return Status::Error("uploaded scene handle not found");
   }
-  frameStatus = ValidateRenderFrameContext(frameContext, true);
-  if (!frameStatus.ok) {
-    return frameStatus;
+  const bool collectHistograms = input.settings.collectProjectionHistograms;
+  uint64_t histogramCutoff = 0;
+  {
+    std::lock_guard<std::recursive_mutex> uploadLock(uploadMutex_);
+    frameStatus = ValidateRenderFrameContext(frameContext, true);
+    if (!frameStatus.ok) {
+      return frameStatus;
+    }
+    // A scene can have pending readbacks on several residency instances.
+    if (!collectHistograms) {
+      histogramsDisabledFenceValue = frameContext->submissionFenceValue;
+    }
+    histogramCutoff = histogramsDisabledFenceValue;
   }
   UploadedSceneRuntime& runtime = *runtimePtr;
   const uint32_t requiredPairCapacity =
@@ -3196,6 +3213,9 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   stats.gpuRasterMs = scratch->lastGpuRasterMs;
   stats.gpuDepthMs = scratch->lastGpuDepthMs;
   stats.gpuMs = scratch->lastGpuMs;
+  stats.splatAlpha = {};
+  stats.projectionActiveThreads = {};
+  stats.projectionActiveThreads.maxValue = static_cast<float>(kProjectionActiveThreadHistogramBins);
 
   D3D12_RESOURCE_STATES currentColorState =
       target.transitionMode == ResourceTransitionMode::LibraryManaged ? target.colorStateBefore : D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -3206,8 +3226,10 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
                                                  : D3D12_RESOURCE_STATE_RENDER_TARGET;
 
   GpuFrameResources frameResources{};
+  bool histogramsReady = false;
   auto refreshFrameResources = [&]() {
-    PopulateFrameResources(target, runtime, *scratch, currentColorState, currentDepthState, currentMotionState, frameResources);
+    PopulateFrameResources(target, runtime, *scratch, histogramsReady, currentColorState, currentDepthState, currentMotionState,
+                           frameResources);
   };
   refreshFrameResources();
   const bool writeDepth =
@@ -3397,24 +3419,26 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   const bool sortMetaReady = scratch->sortMetaCopyFence != nullptr && scratch->sortMetaCopyFenceValue != 0 &&
                              scratch->sortMetaCopyFence->GetCompletedValue() >= scratch->sortMetaCopyFenceValue;
   if (scratch->sortMetaReadback != nullptr && scratch->sortMetaCopyPending && sortMetaReady) {
+    const bool readHistograms = collectHistograms && scratch->sortMetaCopyFenceValue > histogramCutoff;
+    const D3D12_RANGE readRange{0, sizeof(SortMetaGpu) + (readHistograms ? kStatsHistogramBytes : 0u)};
     void* mapped = nullptr;
-    if (SUCCEEDED(scratch->sortMetaReadback->Map(0, nullptr, &mapped)) && mapped != nullptr) {
+    if (SUCCEEDED(scratch->sortMetaReadback->Map(0, &readRange, &mapped)) && mapped != nullptr) {
       const SortMetaGpu* meta = reinterpret_cast<const SortMetaGpu*>(mapped);
       scratch->lastPairCount = meta->pairCount;
       scratch->lastVisibleCount = meta->visibleCount;
       scratch->lastVisibleBlocks = meta->visibleBlocks;
       scratch->lastSortPassCount = meta->sortPassCount;
-      scratch->sortMetaReadback->Unmap(0, nullptr);
-    }
-    mapped = nullptr;
-    if (scratch->projectionActiveThreadsReadback != nullptr &&
-        SUCCEEDED(scratch->projectionActiveThreadsReadback->Map(0, nullptr, &mapped)) && mapped != nullptr) {
-      const uint32_t* bins = reinterpret_cast<const uint32_t*>(mapped);
-      std::copy_n(bins, scratch->lastSplatAlphaBins.size(),
-                  scratch->lastSplatAlphaBins.begin());
-      std::copy_n(bins + scratch->lastSplatAlphaBins.size(), scratch->lastProjectionActiveThreadBins.size(),
-                  scratch->lastProjectionActiveThreadBins.begin());
-      scratch->projectionActiveThreadsReadback->Unmap(0, nullptr);
+      if (readHistograms) {
+        const uint32_t* bins = reinterpret_cast<const uint32_t*>(meta + 1);
+        for (size_t i = 0; i < kSplatAlphaHistogramBins; ++i) {
+          stats.splatAlpha.bins[i] = static_cast<float>(bins[i]);
+        }
+        for (size_t i = 0; i < kProjectionActiveThreadHistogramBins; ++i) {
+          stats.projectionActiveThreads.bins[i] = static_cast<float>(bins[kSplatAlphaHistogramBins + i]);
+        }
+      }
+      const D3D12_RANGE writtenRange{0, 0};
+      scratch->sortMetaReadback->Unmap(0, &writtenRange);
     }
     scratch->sortMetaCopyFence.Reset();
     scratch->sortMetaCopyFenceValue = 0;
@@ -3528,7 +3552,7 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   refreshFrameResources();
 
   commandList->SetComputeRootSignature(finalizeRootSignature_.Get());
-  commandList->SetPipelineState(resetPso_.Get());
+  commandList->SetPipelineState(collectHistograms ? resetWithHistogramsPso_.Get() : resetPso_.Get());
   commandList->SetComputeRootUnorderedAccessView(0, scratch->visibleCounterBuffer->GetGPUVirtualAddress());
   commandList->SetComputeRootUnorderedAccessView(1, scratch->drawArgsBuffer->GetGPUVirtualAddress());
   commandList->Dispatch(1, 1, 1);
@@ -3539,7 +3563,7 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   commandList->ResourceBarrier(1, &barrier);
 
   commandList->SetComputeRootSignature(prepRootSignature_.Get());
-  commandList->SetPipelineState(prepPso_.Get());
+  commandList->SetPipelineState(collectHistograms ? prepWithHistogramsPso_.Get() : prepPso_.Get());
   commandList->SetComputeRootUnorderedAccessView(3, scratch->sortKeysBuffer->GetGPUVirtualAddress());
   commandList->SetComputeRootUnorderedAccessView(4, scratch->sortValuesBuffer->GetGPUVirtualAddress());
   commandList->SetComputeRootUnorderedAccessView(5, scratch->visibleCounterBuffer->GetGPUVirtualAddress());
@@ -3592,6 +3616,7 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   scratch->oneSweepDispatchArgsState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 
   writeTimestamp(kTimestampPrepareEnd);
+  histogramsReady = collectHistograms;
   refreshFrameResources();
   if (options != nullptr && options->hooks != nullptr) {
     Status hookStatus = invokeStage(options->hooks->afterPrepare, RenderHookStage::AfterPrepare);
@@ -3647,7 +3672,7 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
                                                  false);
     sortContext.visibleCounter = MakeBufferView(scratch->visibleCounterBuffer.Get(),
                                                 scratch->visibleCounterState,
-                                                16u,
+                                                kVisibleCountBytes,
                                                 4u,
                                                 GpuViewLifetime::CurrentRenderCall,
                                                 GpuResourceAccess::ReadWrite,
@@ -3792,19 +3817,20 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
     sortMetaValid = true;
   }
 
-  if (sortMetaValid && scratch->sortMetaReadback != nullptr && scratch->projectionActiveThreadsReadback != nullptr &&
-      !scratch->sortMetaCopyPending &&
+  if (sortMetaValid && scratch->sortMetaReadback != nullptr && !scratch->sortMetaCopyPending &&
       scratch->sortStatsFrame % kSortStatsReadbackPeriod == 0) {
     Transition(commandList, scratch->sortMetaBuffer.Get(), scratch->sortMetaState, D3D12_RESOURCE_STATE_COPY_SOURCE);
     scratch->sortMetaState = D3D12_RESOURCE_STATE_COPY_SOURCE;
     commandList->CopyBufferRegion(scratch->sortMetaReadback.Get(), 0, scratch->sortMetaBuffer.Get(), 0, sizeof(SortMetaGpu));
-    Transition(commandList, scratch->visibleCounterBuffer.Get(), scratch->visibleCounterState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    scratch->visibleCounterState = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    commandList->CopyBufferRegion(scratch->projectionActiveThreadsReadback.Get(),
-                                  0,
-                                  scratch->visibleCounterBuffer.Get(),
-                                  kSplatAlphaHistogramOffset,
-                                  kStatsHistogramBytes);
+    if (collectHistograms) {
+      Transition(commandList, scratch->visibleCounterBuffer.Get(), scratch->visibleCounterState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      scratch->visibleCounterState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      commandList->CopyBufferRegion(scratch->sortMetaReadback.Get(),
+                                    sizeof(SortMetaGpu),
+                                    scratch->visibleCounterBuffer.Get(),
+                                    kSplatAlphaHistogramOffset,
+                                    kStatsHistogramBytes);
+    }
     scratch->sortMetaCopyFrame = scratch->sortStatsFrame;
     scratch->sortMetaCopyFence = frameContext->fence;
     scratch->sortMetaCopyFenceValue = frameContext->submissionFenceValue;
@@ -3914,16 +3940,6 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   stats.gaussiansVisible += std::min<uint32_t>(scratch->lastVisibleCount, runtime.sceneGaussianCount);
   stats.sortPasses += sortPassCount;
   stats.sortBackend = activeSortBackend;
-  stats.splatAlpha.minValue = 0.0f;
-  stats.splatAlpha.maxValue = 1.0f;
-  for (size_t i = 0; i < scratch->lastSplatAlphaBins.size(); ++i) {
-    stats.splatAlpha.bins[i] = static_cast<float>(scratch->lastSplatAlphaBins[i]);
-  }
-  stats.projectionActiveThreads.minValue = 0.0f;
-  stats.projectionActiveThreads.maxValue = 64.0f;
-  for (size_t i = 0; i < scratch->lastProjectionActiveThreadBins.size(); ++i) {
-    stats.projectionActiveThreads.bins[i] = static_cast<float>(scratch->lastProjectionActiveThreadBins[i]);
-  }
 
   if (outResult != nullptr) {
     outResult->stats = stats;

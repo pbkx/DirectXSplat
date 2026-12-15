@@ -313,6 +313,10 @@ renderer.Initialize(context, config);
 
 Most apps can start with defaults.
 
+Projection histograms are off by default. To collect them, set `input.settings.collectProjectionHistograms = true` before calling `Render(...)`. The viewer enables them only while the Statistics panel is open. `Draw(...)` leaves them disabled.
+
+The bins in `FrameStats::splatAlpha` and `FrameStats::projectionActiveThreads` are zero when collection is disabled. After you enable collection, they remain zero until the first GPU readback completes. Visible splat counts and GPU timing do not require projection histograms.
+
 ## Scene Loading
 
 Advanced renderer integrations load `directxsplat::Scene` directly:
@@ -409,6 +413,8 @@ if (FAILED(hr)) {
 
 Returned resources are renderer-owned. Respect `callerMayTransition` and `callerMayWrite`, and do not cache raw resource pointers beyond the snapshot or lease lifetime.
 Use `GetUploadedSceneGpuResources` only for a non-leasing snapshot; use `AcquireUploadedSceneGpuResources` before recording external GPU work that references the returned resources. After submitting that external GPU work, signal `resources.leaseFence` with `resources.leaseFenceValue`.
+
+When `RenderSettings::collectProjectionHistograms` is enabled, render hooks can access the histogram data starting at `RenderHookStage::AfterPrepare`. Before that stage or when collection is disabled, `GpuFrameResources::visibleCounter` exposes only the pair count and visible splat count, and `GpuFrameResources::projectionActiveThreads` is invalid.
 
 ## Convenience Wrappers
 

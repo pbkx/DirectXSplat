@@ -2,7 +2,6 @@
 
 #include <d3d12.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -56,7 +55,8 @@ class GaussianRasterPipeline {
                 FrameStats& stats,
                 const AdvancedRenderOptions* options,
                 RenderResult* outResult,
-                const RenderFrameContext* frameContext);
+                const RenderFrameContext* frameContext,
+                uint64_t& histogramsDisabledFenceValue);
   Status GetSceneGpuResources(uint64_t sceneId,
                               const RenderFrameContext* frameContext,
                               bool acquireLease,
@@ -161,7 +161,6 @@ class GaussianRasterPipeline {
     Microsoft::WRL::ComPtr<ID3D12Resource> oneSweepIndexBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> oneSweepDispatchArgsBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> sortMetaReadback;
-    Microsoft::WRL::ComPtr<ID3D12Resource> projectionActiveThreadsReadback;
     Microsoft::WRL::ComPtr<ID3D12Resource> drawArgsBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> prepConstantsUpload;
     Microsoft::WRL::ComPtr<ID3D12Resource> rasterConstantsUpload;
@@ -182,8 +181,6 @@ class GaussianRasterPipeline {
     uint32_t lastVisibleCount = 0;
     uint32_t lastVisibleBlocks = 0;
     uint32_t lastSortPassCount = 0;
-    std::array<uint32_t, 50> lastSplatAlphaBins{};
-    std::array<uint32_t, 64> lastProjectionActiveThreadBins{};
     uint32_t sortStatsFrame = 0;
     uint32_t sortMetaCopyFrame = 0;
     Microsoft::WRL::ComPtr<ID3D12Fence> sortMetaCopyFence;
@@ -360,6 +357,7 @@ class GaussianRasterPipeline {
   void PopulateFrameResources(const RenderTargetBinding& target,
                               const UploadedSceneRuntime& runtime,
                               const RenderScratch& scratch,
+                              bool histogramsReady,
                               D3D12_RESOURCE_STATES colorState,
                               D3D12_RESOURCE_STATES depthState,
                               D3D12_RESOURCE_STATES motionState,
@@ -387,10 +385,12 @@ class GaussianRasterPipeline {
   Microsoft::WRL::ComPtr<ID3D12RootSignature> rasterRootSignature_;
 
   Microsoft::WRL::ComPtr<ID3D12PipelineState> prepPso_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> prepWithHistogramsPso_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> fillSortTailPso_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> sortMetaPso_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> buildSortDispatchArgsPso_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> resetPso_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> resetWithHistogramsPso_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> finalizePso_;
   mutable std::mutex colorRasterMutex_;
   std::unordered_map<int, Microsoft::WRL::ComPtr<ID3D12PipelineState>> colorRasterPsos_;
