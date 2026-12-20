@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 
+#include "app/render/ViewerShaders.h"
 #include "directxsplat/settings.h"
 #include "renderer/RendererLimits.h"
 #include "renderer/raster/GaussianShaders.h"
@@ -33,6 +34,15 @@ D3D12_SHADER_DESC ReflectShader(IDxcUtils* utils, std::span<const unsigned char>
   D3D12_SHADER_DESC desc{};
   REQUIRE(SUCCEEDED(reflection->GetDesc(&desc)));
   return desc;
+}
+
+void CheckShaderBinding(ID3D12ShaderReflection* reflection, const char* name, D3D_SHADER_INPUT_TYPE type, UINT slot) {
+  CAPTURE(name);
+  D3D12_SHADER_INPUT_BIND_DESC binding{};
+  REQUIRE(SUCCEEDED(reflection->GetResourceBindingDescByName(name, &binding)));
+  CHECK(binding.Type == type);
+  CHECK(binding.BindPoint == slot);
+  CHECK(binding.Space == 0u);
 }
 
 }
@@ -103,6 +113,11 @@ TEST_CASE("Embedded shaders validate against their target shader models") {
   validate(embedded::kVSProjectedDepth, D3D12_SHVER_VERTEX_SHADER);
   validate(embedded::kPSDepth, D3D12_SHVER_PIXEL_SHADER);
 
+  validate(embedded::kVSCameraFrame, D3D12_SHVER_VERTEX_SHADER);
+  validate(embedded::kPSCameraFrame, D3D12_SHVER_PIXEL_SHADER);
+  validate(embedded::kVSImGui, D3D12_SHVER_VERTEX_SHADER);
+  validate(embedded::kPSImGui, D3D12_SHVER_PIXEL_SHADER);
+
   validate(embedded::kInitSweep, D3D12_SHVER_COMPUTE_SHADER, 0, 256);
   validate(embedded::kGlobalHistogram, D3D12_SHVER_COMPUTE_SHADER, 0, 128);
   validate(embedded::kScan, D3D12_SHVER_COMPUTE_SHADER, 0, 256);
@@ -114,6 +129,33 @@ TEST_CASE("Embedded shaders validate against their target shader models") {
   validate(embedded::kDigitBinning3584Native16, D3D12_SHVER_COMPUTE_SHADER, 2, 512, true);
   validate(embedded::kDigitBinning7680, D3D12_SHVER_COMPUTE_SHADER, 0, 512);
   validate(embedded::kDigitBinning7680Native16, D3D12_SHVER_COMPUTE_SHADER, 2, 512, true);
+}
+
+TEST_CASE("Viewer shaders match the camera and ImGui root signatures") {
+  ComPtr<IDxcUtils> utils;
+  REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()))));
+
+  auto checkTransform = [&](std::span<const unsigned char> shader, const char* name, D3D_SHADER_VARIABLE_CLASS layout) {
+    CAPTURE(name);
+    const auto reflection = CreateReflection(utils.Get(), shader);
+    CheckShaderBinding(reflection.Get(), name, D3D_SIT_CBUFFER, 0u);
+    auto* constants = reflection->GetConstantBufferByName(name);
+    D3D12_SHADER_BUFFER_DESC desc{};
+    REQUIRE(SUCCEEDED(constants->GetDesc(&desc)));
+    CHECK(desc.Size == 16 * sizeof(float));
+    D3D12_SHADER_TYPE_DESC matrix{};
+    REQUIRE(SUCCEEDED(constants->GetVariableByIndex(0)->GetType()->GetDesc(&matrix)));
+    CHECK(matrix.Class == layout);
+    CHECK(matrix.Rows == 4u);
+    CHECK(matrix.Columns == 4u);
+  };
+
+  checkTransform(embedded::kVSCameraFrame, "FrameConstants", D3D_SVC_MATRIX_ROWS);
+  checkTransform(embedded::kVSImGui, "vertexBuffer", D3D_SVC_MATRIX_COLUMNS);
+  CHECK(ReflectShader(utils.Get(), embedded::kPSCameraFrame).BoundResources == 0u);
+  const auto pixel = CreateReflection(utils.Get(), embedded::kPSImGui);
+  CheckShaderBinding(pixel.Get(), "texture0", D3D_SIT_TEXTURE, 0u);
+  CheckShaderBinding(pixel.Get(), "sampler0", D3D_SIT_SAMPLER, 0u);
 }
 
 TEST_CASE("OneSweep selects a compatible pair shader and matching partition size") {
@@ -179,16 +221,9 @@ TEST_CASE("Prepare and raster shaders share projection constants and packed scen
 
   auto checkProjection = [&](std::span<const unsigned char> shader, UINT chunkSlot) {
     const auto reflection = CreateReflection(utils.Get(), shader);
-    auto checkBinding = [&](const char* name, D3D_SHADER_INPUT_TYPE type, UINT slot) {
-      CAPTURE(name);
-      D3D12_SHADER_INPUT_BIND_DESC binding{};
-      REQUIRE(SUCCEEDED(reflection->GetResourceBindingDescByName(name, &binding)));
-      CHECK(binding.Type == type);
-      CHECK(binding.BindPoint == slot);
-    };
-    checkBinding("PrepConstants", D3D_SIT_CBUFFER, 0u);
-    checkBinding("gSceneGaussians", D3D_SIT_BYTEADDRESS, 0u);
-    checkBinding("gChunkPrep", D3D_SIT_STRUCTURED, chunkSlot);
+    CheckShaderBinding(reflection.Get(), "PrepConstants", D3D_SIT_CBUFFER, 0u);
+    CheckShaderBinding(reflection.Get(), "gSceneGaussians", D3D_SIT_BYTEADDRESS, 0u);
+    CheckShaderBinding(reflection.Get(), "gChunkPrep", D3D_SIT_STRUCTURED, chunkSlot);
 
     auto* constants = reflection->GetConstantBufferByName("PrepConstants");
     D3D12_SHADER_BUFFER_DESC desc{};

@@ -58,7 +58,7 @@ find_program(DIRECTXSPLAT_DXC_EXECUTABLE NAMES dxc
   HINTS
     "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/${DIRECTXSPLAT_ARCH_DIR}"
     ${DIRECTXSPLAT_SDK_BIN_DIRS}
-  DOC "DirectX Shader Compiler used to build the Gaussian and OneSweep shaders"
+  DOC "DirectX Shader Compiler used to build the embedded shaders"
   REQUIRED
 )
 
@@ -73,13 +73,18 @@ get_property(DIRECTXSPLAT_ZSTD_SOURCE_DIR GLOBAL PROPERTY DIRECTXSPLAT_ZSTD_SOUR
 if(NOT DIRECTXSPLAT_ZSTD_SOURCE_DIR)
   message(FATAL_ERROR "DirectXSplat requires Zstandard sources to load SPZ v4 scenes.")
 endif()
+include("${DIRECTXSPLAT_CMAKE_DIR}/PrepareImGuiDx12.cmake")
+set(DIRECTXSPLAT_IMGUI_DX12_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/imgui")
+directxsplat_prepare_imgui_dx12("${DIRECTXSPLAT_IMGUI_SOURCE_DIR}/backends/imgui_impl_dx12.cpp"
+  "${DIRECTXSPLAT_IMGUI_DX12_DIR}")
+
 set(DIRECTXSPLAT_IMGUI_SOURCES
   ${DIRECTXSPLAT_IMGUI_SOURCE_DIR}/imgui.cpp
   ${DIRECTXSPLAT_IMGUI_SOURCE_DIR}/imgui_draw.cpp
   ${DIRECTXSPLAT_IMGUI_SOURCE_DIR}/imgui_tables.cpp
   ${DIRECTXSPLAT_IMGUI_SOURCE_DIR}/imgui_widgets.cpp
   ${DIRECTXSPLAT_IMGUI_SOURCE_DIR}/imgui_demo.cpp
-  ${DIRECTXSPLAT_IMGUI_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
+  ${DIRECTXSPLAT_IMGUI_DX12_DIR}/imgui_impl_dx12.cpp
   ${DIRECTXSPLAT_IMGUI_SOURCE_DIR}/backends/imgui_impl_win32.cpp
 )
 set(DIRECTXSPLAT_THIRDPARTY_SOURCES
@@ -114,6 +119,11 @@ foreach(entry IN ITEMS PSMainBeauty PSDepth)
   directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl"
     ${entry} ps_6_0 DEPENDS "${DIRECTXSPLAT_PROJECTION_SHADER}")
 endforeach()
+
+directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/camera_frame.hlsl" VSCameraFrame vs_6_0)
+directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/camera_frame.hlsl" PSCameraFrame ps_6_0)
+directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_IMGUI_DX12_DIR}/vertex.hlsl" main vs_6_0 NAME VSImGui)
+directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_IMGUI_DX12_DIR}/pixel.hlsl" main ps_6_0 NAME PSImGui)
 
 function(directxsplat_compile_onesweep entry name profile)
   directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/OneSweep.hlsl"
@@ -196,7 +206,6 @@ target_link_libraries(directxsplat
     d3d12
     dxgi
     dxguid
-    d3dcompiler
     windowscodecs
     ole32
     dwmapi

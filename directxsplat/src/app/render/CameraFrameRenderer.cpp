@@ -1,14 +1,13 @@
 #include "render/CameraFrameRenderer.h"
 
-#include <d3dcompiler.h>
-
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <sstream>
 #include <string>
-#include <utility>
+
+#include "render/ViewerShaders.h"
 
 namespace directxsplat {
 
@@ -26,74 +25,10 @@ struct CameraFrameInstance {
   float row3[4]{};
 };
 
-const char kCameraFrameShader[] = R"(
-#pragma pack_matrix(row_major)
-
-cbuffer FrameConstants : register(b0) {
-  float4x4 viewProjection;
-};
-
-struct VSIn {
-  float3 position : POSITION;
-  float3 color : COLOR;
-  float4 model0 : MODEL0;
-  float4 model1 : MODEL1;
-  float4 model2 : MODEL2;
-  float4 model3 : MODEL3;
-};
-
-struct VSOut {
-  float4 position : SV_Position;
-  float4 color : COLOR;
-};
-
-VSOut VSMain(VSIn input) {
-  float4x4 model = float4x4(input.model0, input.model1, input.model2, input.model3);
-  float4 world = mul(model, float4(input.position, 1.0f));
-
-  VSOut output;
-  output.position = mul(viewProjection, world);
-  output.color = float4(input.color, 1.0f);
-  return output;
-}
-
-float4 PSMain(VSOut input) : SV_Target {
-  return input.color;
-}
-)";
-
 std::string HrString(HRESULT hr) {
   std::ostringstream ss;
   ss << "0x" << std::hex << static_cast<unsigned long>(hr);
   return ss.str();
-}
-
-Status CompileCameraFrameShader(const char* entry, const char* profile, ComPtr<ID3DBlob>& blob) {
-  ComPtr<ID3DBlob> errorBlob;
-  UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
-#if defined(NDEBUG)
-  flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
-#endif
-  const HRESULT hr = D3DCompile(kCameraFrameShader,
-                                std::strlen(kCameraFrameShader),
-                                "camera_frame",
-                                nullptr,
-                                nullptr,
-                                entry,
-                                profile,
-                                flags,
-                                0,
-                                blob.GetAddressOf(),
-                                errorBlob.GetAddressOf());
-  if (FAILED(hr)) {
-    std::string message = std::string("camera frame shader compile failed: ") + entry;
-    if (errorBlob != nullptr && errorBlob->GetBufferPointer() != nullptr && errorBlob->GetBufferSize() > 0) {
-      message += " : ";
-      message.append(static_cast<const char*>(errorBlob->GetBufferPointer()), errorBlob->GetBufferSize());
-    }
-    return Status::Error(std::move(message));
-  }
-  return Status::Ok();
 }
 
 Vec3 TransformPoint(const Mat4& matrix, const Vec3& point) {
@@ -267,17 +202,6 @@ Status CameraFrameRenderer::CreatePipeline() {
     return Status::Error("failed creating camera frame root signature " + HrString(hr));
   }
 
-  ComPtr<ID3DBlob> vsBlob;
-  ComPtr<ID3DBlob> psBlob;
-  Status status = CompileCameraFrameShader("VSMain", "vs_5_1", vsBlob);
-  if (!status.ok) {
-    return status;
-  }
-  status = CompileCameraFrameShader("PSMain", "ps_5_1", psBlob);
-  if (!status.ok) {
-    return status;
-  }
-
   D3D12_INPUT_ELEMENT_DESC inputElements[6]{};
   inputElements[0] = {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
                       D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
@@ -308,8 +232,8 @@ Status CameraFrameRenderer::CreatePipeline() {
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
   desc.pRootSignature = rootSignature_.Get();
-  desc.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
-  desc.PS = {psBlob->GetBufferPointer(), psBlob->GetBufferSize()};
+  desc.VS = {embedded::kVSCameraFrame, sizeof(embedded::kVSCameraFrame)};
+  desc.PS = {embedded::kPSCameraFrame, sizeof(embedded::kPSCameraFrame)};
   desc.BlendState = blend;
   desc.SampleMask = UINT_MAX;
   desc.RasterizerState = raster;
