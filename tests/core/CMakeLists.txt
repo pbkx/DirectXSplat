@@ -35,7 +35,9 @@ if(DIRECTXSPLAT_ENABLE_GPU_TESTS)
   )
   foreach(entry IN ITEMS CSCaptureSortCounts CSTestSortPairCapacity)
     directxsplat_compile_shader(DirectXSplatRendererTests "${CMAKE_CURRENT_SOURCE_DIR}/SortCounts.hlsl"
-      ${entry} cs_6_0 "${PROJECT_SOURCE_DIR}/directxsplat/src/shaders/gaussian_compute.hlsl")
+      ${entry} cs_6_0
+      "${PROJECT_SOURCE_DIR}/directxsplat/src/shaders/gaussian_compute.hlsl"
+      "${PROJECT_SOURCE_DIR}/directxsplat/src/shaders/gaussian_projection.hlsli")
   endforeach()
 
   target_link_libraries(DirectXSplatRendererTests PRIVATE DirectXSplat::DirectXSplat doctest::doctest)

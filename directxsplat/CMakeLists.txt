@@ -144,15 +144,19 @@ add_library(directxsplat STATIC ${DIRECTXSPLAT_SOURCES})
 add_library(directxsplat::directxsplat ALIAS directxsplat)
 add_library(DirectXSplat::DirectXSplat ALIAS directxsplat)
 
+set(DIRECTXSPLAT_PROJECTION_SHADER "${DIRECTXSPLAT_SHADER_DIR}/gaussian_projection.hlsli")
 foreach(entry IN ITEMS CSPrepare CSPrepareWithHistograms CSFillSortTail CSBuildSortMeta
                        CSBuildOneSweepDispatchArgs CSReset CSResetWithHistograms CSFinalizeDrawArgs)
-  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_compute.hlsl" ${entry} cs_6_0)
+  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_compute.hlsl"
+    ${entry} cs_6_0 "${DIRECTXSPLAT_PROJECTION_SHADER}")
 endforeach()
 foreach(entry IN ITEMS VSMainBeauty VSMainDepth)
-  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl" ${entry} vs_6_0)
+  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl"
+    ${entry} vs_6_0 "${DIRECTXSPLAT_PROJECTION_SHADER}")
 endforeach()
 foreach(entry IN ITEMS PSMainBeauty PSDepth)
-  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl" ${entry} ps_6_0)
+  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl"
+    ${entry} ps_6_0 "${DIRECTXSPLAT_PROJECTION_SHADER}")
 endforeach()
 
 set_target_properties(directxsplat PROPERTIES

@@ -4,10 +4,7 @@
 #include <dxcapi.h>
 #include <wrl/client.h>
 
-#include <filesystem>
-#include <fstream>
 #include <span>
-#include <sstream>
 #include <string>
 
 #include "directxsplat/settings.h"
@@ -18,17 +15,15 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-std::string ReadTextFile(const std::filesystem::path& path) {
-  std::ifstream file(path, std::ios::binary);
-  std::ostringstream out;
-  out << file.rdbuf();
-  return out.str();
-}
-
-D3D12_SHADER_DESC ReflectShader(IDxcUtils* utils, std::span<const unsigned char> shader, UINT64 requiredFlags = 0) {
+ComPtr<ID3D12ShaderReflection> CreateReflection(IDxcUtils* utils, std::span<const unsigned char> shader) {
   const DxcBuffer buffer{shader.data(), shader.size(), DXC_CP_ACP};
   ComPtr<ID3D12ShaderReflection> reflection;
   REQUIRE(SUCCEEDED(utils->CreateReflection(&buffer, IID_PPV_ARGS(reflection.GetAddressOf()))));
+  return reflection;
+}
+
+D3D12_SHADER_DESC ReflectShader(IDxcUtils* utils, std::span<const unsigned char> shader, UINT64 requiredFlags = 0) {
+  const auto reflection = CreateReflection(utils, shader);
   if (requiredFlags != 0) {
     CHECK((reflection->GetRequiresFlags() & requiredFlags) == requiredFlags);
   }
@@ -111,23 +106,49 @@ TEST_CASE("Projection reserves sort entries per wave and skips histogram work by
   CHECK(reset.cTextureStoreInstructions < resetWithHistograms.cTextureStoreInstructions);
 }
 
-TEST_CASE("Shaders expose render settings constants") {
-  const std::filesystem::path root = std::filesystem::path(DIRECTXSPLAT_TEST_ASSET_DIR).parent_path().parent_path();
-  const std::string compute =
-      ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_compute.hlsl");
-  const std::string raster =
-      ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_raster.hlsl");
+TEST_CASE("Prepare and raster shaders share projection constants and packed scene bindings") {
+  ComPtr<IDxcUtils> utils;
+  REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()))));
 
-  REQUIRE_FALSE(compute.empty());
-  REQUIRE_FALSE(raster.empty());
-  CHECK(compute.find("gRenderType") != std::string::npos);
-  CHECK(compute.find("gGammaCorrection") != std::string::npos);
-  CHECK(compute.find("gBackgroundColor") != std::string::npos);
-  CHECK(compute.find("gShadingDegree") != std::string::npos);
-  CHECK(raster.find("gRenderType") != std::string::npos);
-  CHECK(raster.find("gGammaCorrection") != std::string::npos);
-  CHECK(raster.find("gBackgroundColor") != std::string::npos);
-  CHECK(raster.find("gShadingDegree") != std::string::npos);
+  auto checkProjection = [&](std::span<const unsigned char> shader, UINT chunkSlot) {
+    const auto reflection = CreateReflection(utils.Get(), shader);
+    auto checkBinding = [&](const char* name, D3D_SHADER_INPUT_TYPE type, UINT slot) {
+      CAPTURE(name);
+      D3D12_SHADER_INPUT_BIND_DESC binding{};
+      REQUIRE(SUCCEEDED(reflection->GetResourceBindingDescByName(name, &binding)));
+      CHECK(binding.Type == type);
+      CHECK(binding.BindPoint == slot);
+    };
+    checkBinding("PrepConstants", D3D_SIT_CBUFFER, 0u);
+    checkBinding("gSceneGaussians", D3D_SIT_BYTEADDRESS, 0u);
+    checkBinding("gChunkPrep", D3D_SIT_STRUCTURED, chunkSlot);
+
+    auto* constants = reflection->GetConstantBufferByName("PrepConstants");
+    D3D12_SHADER_BUFFER_DESC desc{};
+    REQUIRE(SUCCEEDED(constants->GetDesc(&desc)));
+    CHECK(desc.Size == 272u);
+    auto checkOffset = [&](const char* name, UINT offset) {
+      CAPTURE(name);
+      D3D12_SHADER_VARIABLE_DESC variable{};
+      REQUIRE(SUCCEEDED(constants->GetVariableByName(name)->GetDesc(&variable)));
+      CHECK(variable.StartOffset == offset);
+    };
+    checkOffset("gRenderType", 184u);
+    checkOffset("gShadingDegree", 192u);
+    checkOffset("gPositiveViewSpaceZ", 196u);
+    checkOffset("gGammaCorrection", 204u);
+    checkOffset("gBackgroundColor", 224u);
+    checkOffset("gSceneGaussianStride", 244u);
+    checkOffset("gRgbaOffset", 256u);
+    checkOffset("gShOffset", 260u);
+    checkOffset("gIdOffset", 264u);
+    checkOffset("gChunkDispatchStride", 268u);
+  };
+
+  checkProjection(embedded::kCSPrepare, 1u);
+  checkProjection(embedded::kCSPrepareWithHistograms, 1u);
+  checkProjection(embedded::kVSMainBeauty, 2u);
+  checkProjection(embedded::kVSMainDepth, 2u);
 }
 
 }  // namespace directxsplat

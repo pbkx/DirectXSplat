@@ -60,38 +60,28 @@ TEST_CASE("CPU diagnostic parameter block layout remains stable") {
 
 TEST_CASE("HLSL keeps the renderer-visible packed Gaussian layout fields") {
   const std::filesystem::path root = std::filesystem::path(DIRECTXSPLAT_TEST_ASSET_DIR).parent_path().parent_path();
-  const std::string compute =
-      ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_compute.hlsl");
-  const std::string raster =
-      ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_raster.hlsl");
+  const std::string projection =
+      ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_projection.hlsli");
 
-  REQUIRE_FALSE(compute.empty());
-  REQUIRE_FALSE(raster.empty());
-  CHECK(compute.find("uint gSceneGaussianStride") != std::string::npos);
-  CHECK(compute.find("uint gRgbaOffset") != std::string::npos);
-  CHECK(compute.find("uint gShOffset") != std::string::npos);
-  CHECK(compute.find("uint gIdOffset") != std::string::npos);
-  CHECK(compute.find("return index * gSceneGaussianStride") != std::string::npos);
-  CHECK(raster.find("uint gSceneGaussianStride") != std::string::npos);
-  CHECK(raster.find("uint gRgbaOffset") != std::string::npos);
-  CHECK(raster.find("uint gShOffset") != std::string::npos);
-  CHECK(raster.find("uint gIdOffset") != std::string::npos);
-  CHECK(raster.find("return index * gSceneGaussianStride") != std::string::npos);
+  REQUIRE_FALSE(projection.empty());
+  CHECK(projection.find("uint gSceneGaussianStride") != std::string::npos);
+  CHECK(projection.find("uint gRgbaOffset") != std::string::npos);
+  CHECK(projection.find("uint gShOffset") != std::string::npos);
+  CHECK(projection.find("uint gIdOffset") != std::string::npos);
+  CHECK(projection.find("return index * gSceneGaussianStride") != std::string::npos);
 }
 
 TEST_CASE("Shaders stay final-only") {
   const std::filesystem::path root = std::filesystem::path(DIRECTXSPLAT_TEST_ASSET_DIR).parent_path().parent_path();
-  const std::string compute =
-      ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_compute.hlsl");
-  const std::string raster =
-      ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_raster.hlsl");
-
-  REQUIRE_FALSE(compute.empty());
-  REQUIRE_FALSE(raster.empty());
-  CHECK(compute.find("gVisualization == 16u") == std::string::npos);
-  CHECK(raster.find("PSMainDebug") == std::string::npos);
-  CHECK(raster.find("VSMainDebug") == std::string::npos);
-  CHECK(raster.find("case 15u") == std::string::npos);
+  for (const char* file : {"gaussian_compute.hlsl", "gaussian_raster.hlsl", "gaussian_projection.hlsli"}) {
+    CAPTURE(file);
+    const std::string source = ReadTextFile(root / "directxsplat" / "src" / "shaders" / file);
+    REQUIRE_FALSE(source.empty());
+    CHECK(source.find("gVisualization == 16u") == std::string::npos);
+    CHECK(source.find("PSMainDebug") == std::string::npos);
+    CHECK(source.find("VSMainDebug") == std::string::npos);
+    CHECK(source.find("case 15u") == std::string::npos);
+  }
 }
 
 TEST_CASE("Renderer residency cache keys include view-space depth convention") {

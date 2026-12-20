@@ -1333,6 +1333,75 @@ TEST_CASE("Renderer blends overlapping equal-depth splats in their compacted ord
   REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
 }
 
+TEST_CASE("Prepare, color and depth agree at the projected size and opacity cutoffs") {
+  RenderHarness harness;
+  const Status init = harness.Initialize();
+  REQUIRE_MESSAGE(init.ok, init.message);
+
+  SortCountProbe probe;
+  probe.Initialize(harness.device());
+  RenderHooks hooks{};
+  hooks.afterPrepare = [&](const RenderHookContext& context) { probe.Capture(context); };
+  AdvancedRenderOptions options{};
+  options.hooks = &hooks;
+
+  // Center both splats on pixels. Antialiasing widens the smaller splat and drops the
+  // opacity of the larger one below 1/255.
+  RenderInput input = MakeRenderInput(65, 65);
+  input.settings.outputDepth = true;
+  const float x = 12.0f * 2.5f / (32.5f * input.proj.m[0]);
+  Gaussian tiny = MakeGaussian({-x, 0.0f, 2.5f}, 1.0f, 0.0f, 0.0f);
+  tiny.scale = {0.0055f, 0.0055f, 0.0055f};
+  tiny.opacity = 4.0f;
+  Gaussian faint = MakeGaussian({x, 0.0f, 2.5f}, 0.0f, 1.0f, 0.0f);
+  faint.scale = {0.008f, 0.008f, 0.008f};
+  faint.opacity = -4.0f;
+  GaussianSet set{};
+  set.gaussians = {tiny, faint};
+  Scene scene{};
+  scene.splatSets.push_back(std::move(set));
+  UploadedSceneHandle sceneHandle{};
+  REQUIRE(harness.renderer().CreateUploadedScene(scene, sceneHandle).ok);
+
+  const Vec4 clip = Mul(input.proj, Vec4{0.0f, 0.0f, 2.5f, 1.0f});
+  constexpr size_t left = 32u * 65u + 20u;
+  constexpr size_t right = 32u * 65u + 44u;
+  for (bool antialiasing : {false, true}) {
+    for (bool histograms : {false, true}) {
+      CAPTURE(antialiasing);
+      CAPTURE(histograms);
+      const RenderFrameContext frameContext = harness.FrameContext();
+      input.frameIndex = frameContext.frameIndex;
+      input.settings.antialiasing = antialiasing;
+      input.settings.collectProjectionHistograms = histograms;
+      REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, frameContext).ok);
+      OffscreenFrame frame{};
+      REQUIRE(harness.CreateOffscreenFrame(65, 65, frame, DXGI_FORMAT_R8G8B8A8_UNORM, true).ok);
+      REQUIRE(harness.ResetCommandList().ok);
+      RenderResult result{};
+      REQUIRE(harness.renderer().Render(harness.commandList(), frame.binding, sceneHandle, input, options, frameContext, result).ok);
+      harness.QueueColorReadback(frame);
+      harness.QueueReadback(harness.commandList(), frame.depth);
+      REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+      REQUIRE_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
+
+      const SortCounts counts = probe.Readback().afterPrepare;
+      CHECK(counts.attempted == 1u);
+      REQUIRE(counts.committed == 1u);
+      CHECK(counts.indices[0] == (antialiasing ? 0u : 1u));
+      const auto color = harness.ReadbackColor(frame);
+      const auto depth = harness.ReadbackPixels<float>(frame.depth);
+      REQUIRE(color.size() == 65u * 65u * 4u);
+      REQUIRE(depth.size() == 65u * 65u);
+      CHECK((color[left * 4u] > 0u) == antialiasing);
+      CHECK((color[right * 4u + 1u] > 0u) == !antialiasing);
+      CHECK(depth[antialiasing ? left : right] == doctest::Approx(clip.z / clip.w));
+      CHECK(depth[antialiasing ? right : left] == 1.0f);
+    }
+  }
+  REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
+}
+
 TEST_CASE("Renderer toggles projection histograms while preserving pixels, visible counts and GPU timing") {
   RenderHarness harness;
   const Status init = harness.Initialize();
