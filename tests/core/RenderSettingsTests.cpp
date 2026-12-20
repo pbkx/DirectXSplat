@@ -25,10 +25,13 @@ std::string ReadTextFile(const std::filesystem::path& path) {
   return out.str();
 }
 
-D3D12_SHADER_DESC ReflectShader(IDxcUtils* utils, std::span<const unsigned char> shader) {
+D3D12_SHADER_DESC ReflectShader(IDxcUtils* utils, std::span<const unsigned char> shader, UINT64 requiredFlags = 0) {
   const DxcBuffer buffer{shader.data(), shader.size(), DXC_CP_ACP};
   ComPtr<ID3D12ShaderReflection> reflection;
   REQUIRE(SUCCEEDED(utils->CreateReflection(&buffer, IID_PPV_ARGS(reflection.GetAddressOf()))));
+  if (requiredFlags != 0) {
+    CHECK((reflection->GetRequiresFlags() & requiredFlags) == requiredFlags);
+  }
   D3D12_SHADER_DESC desc{};
   REQUIRE(SUCCEEDED(reflection->GetDesc(&desc)));
   return desc;
@@ -92,11 +95,11 @@ TEST_CASE("Embedded Gaussian shaders validate as Shader Model 6.0") {
   validate(embedded::kPSDepth, D3D12_SHVER_PIXEL_SHADER);
 }
 
-TEST_CASE("Projection reserves each sort pair once and skips histogram work by default") {
+TEST_CASE("Projection reserves sort entries per wave and skips histogram work by default") {
   ComPtr<IDxcUtils> utils;
   REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()))));
-  const auto prepare = ReflectShader(utils.Get(), embedded::kCSPrepare);
-  const auto prepareWithHistograms = ReflectShader(utils.Get(), embedded::kCSPrepareWithHistograms);
+  const auto prepare = ReflectShader(utils.Get(), embedded::kCSPrepare, D3D_SHADER_REQUIRES_WAVE_OPS);
+  const auto prepareWithHistograms = ReflectShader(utils.Get(), embedded::kCSPrepareWithHistograms, D3D_SHADER_REQUIRES_WAVE_OPS);
   const auto sortMeta = ReflectShader(utils.Get(), embedded::kCSBuildSortMeta);
   const auto reset = ReflectShader(utils.Get(), embedded::kCSReset);
   const auto resetWithHistograms = ReflectShader(utils.Get(), embedded::kCSResetWithHistograms);

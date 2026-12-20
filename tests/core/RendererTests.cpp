@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "CSCaptureSortCounts.h"
+#include "CSTestSortPairCapacity.h"
 #include "directxsplat/context.h"
 #include "directxsplat/extensions.h"
 #include "directxsplat/gpu_resources.h"
@@ -29,6 +30,7 @@
 #include "directxsplat/renderer.h"
 #include "directxsplat/scene.h"
 #include "directxsplat/settings.h"
+#include "directxsplat/sort.h"
 #include "directxsplat/types.h"
 #include "directxsplat/vram_format.h"
 #include "renderer/RendererLimits.h"
@@ -532,17 +534,19 @@ struct SortCounts {
   uint32_t oneSweepPartitions;
   uint32_t oneSweepGlobalHistPartitions;
   uint32_t packDispatchCount;
-  uint32_t key;
-  uint32_t keyPad[3];
-  uint32_t value;
+  std::array<uint32_t, 4> keys;
+  std::array<uint32_t, 4> values;
+  std::array<uint32_t, 4> indices;
 };
 static_assert(offsetof(SortCounts, pairCount) == 16);
-static_assert(offsetof(SortCounts, key) == 48);
-static_assert(offsetof(SortCounts, value) == 64);
+static_assert(offsetof(SortCounts, keys) == 48);
+static_assert(offsetof(SortCounts, values) == 64);
+static_assert(offsetof(SortCounts, indices) == 80);
 
 struct SortCountSamples {
   SortCounts afterPrepare;
   SortCounts beforeSort;
+  SortCounts afterSort;
   SortCounts overflow;
   SortCounts zeroCapacity;
 };
@@ -559,6 +563,7 @@ class SortCountProbe final : public ISortBackend {
       REQUIRE(SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf()))));
     };
     createPipeline(kCSCaptureSortCounts, capturePso_);
+    createPipeline(kCSTestSortPairCapacity, capacityPso_);
     createPipeline(embedded::kCSBuildSortMeta, sortMetaPso_);
 
     D3D12_HEAP_PROPERTIES heap{};
@@ -583,13 +588,29 @@ class SortCountProbe final : public ISortBackend {
                                                        nullptr, IID_PPV_ARGS(readback_.GetAddressOf()))));
   }
 
-  void AfterPrepare(const RenderHookContext& context) {
+  void Capture(const RenderHookContext& context) {
+    const size_t offset = context.stage == RenderHookStage::AfterPrepare ? offsetof(SortCountSamples, afterPrepare)
+                                                                        : offsetof(SortCountSamples, afterSort);
     Capture(context.commandList, context.resources->visibleCounter, context.resources->sortMeta,
-            offsetof(SortCountSamples, afterPrepare));
+            context.resources->sortedSceneIndices, offset);
+  }
+
+  void TestCapacity(ID3D12GraphicsCommandList* list, uint32_t limit) {
+    const D3D12_GPU_VIRTUAL_ADDRESS address = snapshot_->GetGPUVirtualAddress();
+    list->SetComputeRootSignature(root_.Get());
+    list->SetPipelineState(capacityPso_.Get());
+    list->SetComputeRoot32BitConstant(0, limit, 0);
+    list->SetComputeRootUnorderedAccessView(1, address + offsetof(SortCounts, keys));
+    list->SetComputeRootUnorderedAccessView(2, address + offsetof(SortCounts, values));
+    list->SetComputeRootUnorderedAccessView(3, address);
+    list->Dispatch(1, 1, 1);
+    CopySnapshot(list, offsetof(SortCountSamples, afterPrepare));
+    Rebuild(list, limit, offsetof(SortCountSamples, beforeSort));
   }
 
   Status Sort(const SortDispatchContext& context, SortDispatchResult& result) override {
-    Capture(context.commandList, context.visibleCounter, context.sortMeta, offsetof(SortCountSamples, beforeSort));
+    Capture(context.commandList, context.visibleCounter, context.sortMeta, context.primaryValues,
+            offsetof(SortCountSamples, beforeSort));
     capacity = context.sortEntryCapacity;
     // The renderer allocates room for every splat. Run the same shader on a private copy with smaller capacities.
     Rebuild(context.commandList, capacity - 1u, offsetof(SortCountSamples, overflow));
@@ -612,14 +633,17 @@ class SortCountProbe final : public ISortBackend {
   uint32_t capacity = 0;
 
  private:
-  void Capture(ID3D12GraphicsCommandList* list, const GpuBufferView& counter, const GpuBufferView& meta, size_t offset) {
+  void Capture(ID3D12GraphicsCommandList* list, const GpuBufferView& counter, const GpuBufferView& meta,
+               const GpuBufferView& indices, size_t offset) {
     CHECK(counter.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     CHECK(meta.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    CHECK(indices.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->SetComputeRootSignature(root_.Get());
     list->SetPipelineState(capturePso_.Get());
     list->SetComputeRootUnorderedAccessView(1, counter.gpuVirtualAddress);
     list->SetComputeRootUnorderedAccessView(2, meta.gpuVirtualAddress);
     list->SetComputeRootUnorderedAccessView(3, snapshot_->GetGPUVirtualAddress());
+    list->SetComputeRootUnorderedAccessView(4, indices.gpuVirtualAddress);
     list->Dispatch(1, 1, 1);
     CopySnapshot(list, offset);
   }
@@ -631,8 +655,8 @@ class SortCountProbe final : public ISortBackend {
     list->SetComputeRoot32BitConstants(0, 8, constants, 0);
     list->SetComputeRootUnorderedAccessView(1, address);
     list->SetComputeRootUnorderedAccessView(2, address + offsetof(SortCounts, pairCount));
-    list->SetComputeRootUnorderedAccessView(3, address + offsetof(SortCounts, key));
-    list->SetComputeRootUnorderedAccessView(4, address + offsetof(SortCounts, value));
+    list->SetComputeRootUnorderedAccessView(3, address + offsetof(SortCounts, keys));
+    list->SetComputeRootUnorderedAccessView(4, address + offsetof(SortCounts, values));
     list->Dispatch(1, 1, 1);
     CopySnapshot(list, offset);
   }
@@ -651,6 +675,7 @@ class SortCountProbe final : public ISortBackend {
 
   ComPtr<ID3D12RootSignature> root_;
   ComPtr<ID3D12PipelineState> capturePso_;
+  ComPtr<ID3D12PipelineState> capacityPso_;
   ComPtr<ID3D12PipelineState> sortMetaPso_;
   ComPtr<ID3D12Resource> snapshot_;
   ComPtr<ID3D12Resource> readback_;
@@ -1132,7 +1157,7 @@ TEST_CASE("Renderer publishes attempted and committed counts before the prepare 
   SortCountProbe probe;
   probe.Initialize(harness.device());
   RenderHooks hooks{};
-  hooks.afterPrepare = [&](const RenderHookContext& context) { probe.AfterPrepare(context); };
+  hooks.afterPrepare = [&](const RenderHookContext& context) { probe.Capture(context); };
   AdvancedRenderOptions options{};
   options.hooks = &hooks;
   options.sortBackend = &probe;
@@ -1150,7 +1175,8 @@ TEST_CASE("Renderer publishes attempted and committed counts before the prepare 
     uint32_t total;
     uint32_t visible;
   };
-  const SceneCounts cases[] = {{capacity, capacity}, {capacity, 0u}, {capacity, 2u}, {0u, 0u}};
+  const SceneCounts cases[] = {{capacity, capacity}, {capacity, capacity - 1u}, {257u, 257u}, {capacity, 0u},
+                               {capacity, 1u}, {capacity, 2u}, {0u, 0u}};
   for (const auto& [total, visible] : cases) {
     CAPTURE(total);
     CAPTURE(visible);
@@ -1202,11 +1228,109 @@ TEST_CASE("Renderer publishes attempted and committed counts before the prepare 
       checkCounts(samples.beforeSort, visible, visible);
       checkCounts(samples.overflow, visible, std::min(visible, capacity - 1u));
       checkCounts(samples.zeroCapacity, visible, 0u);
-      CHECK(samples.zeroCapacity.key == 0xFFFFFFFFu);
-      CHECK(samples.zeroCapacity.value == 0u);
+      CHECK(samples.zeroCapacity.keys[0] == 0xFFFFFFFFu);
+      CHECK(samples.zeroCapacity.values[0] == 0u);
     }
     REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
   }
+}
+
+TEST_CASE("Projection clips a sparse wave reservation at the sort capacity") {
+  RenderHarness harness;
+  const Status init = harness.Initialize();
+  REQUIRE_MESSAGE(init.ok, init.message);
+
+  SortCountProbe probe;
+  probe.Initialize(harness.device());
+  for (uint32_t limit = 0u; limit <= 4u; ++limit) {
+    CAPTURE(limit);
+    REQUIRE(harness.ResetCommandList().ok);
+    probe.TestCapacity(harness.commandList(), limit);
+    REQUIRE(harness.ExecuteAndWait().ok);
+    REQUIRE_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
+    const SortCountSamples samples = probe.Readback();
+    CHECK(samples.afterPrepare.attempted == 3u);
+    CHECK(samples.beforeSort.committed == std::min(limit, 3u));
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      CAPTURE(i);
+      const bool written = (i == 1u || i == 2u) && i < limit;
+      const uint32_t lane = i == 1u ? 1u : 3u;
+      CHECK(samples.afterPrepare.keys[i] == (written ? EncodeDepthSortKeyBackToFront(static_cast<float>(lane)) : 0xFFFFFFFFu));
+      CHECK(samples.afterPrepare.values[i] == (written ? lane : 0xFFFFFFFFu));
+    }
+  }
+}
+
+TEST_CASE("Renderer blends overlapping equal-depth splats in their compacted order") {
+  RenderHarness harness;
+  const Status init = harness.Initialize();
+  REQUIRE_MESSAGE(init.ok, init.message);
+
+  SortCountProbe probe;
+  probe.Initialize(harness.device());
+  RenderHooks hooks{};
+  hooks.afterPrepare = [&](const RenderHookContext& context) { probe.Capture(context); };
+  hooks.afterSort = hooks.afterPrepare;
+  AdvancedRenderOptions options{};
+  options.hooks = &hooks;
+
+  // Leave gaps in the first wave and only three splats in the last group.
+  constexpr std::array<uint32_t, 4> indices = {1u, 3u, 255u, 258u};
+  constexpr std::array<Vec3, 4> colors = {{{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                                          {0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 0.0f}}};
+  Gaussian hidden = MakeGaussian({0.2f, 0.0f, 2.5f}, 0.0f, 0.0f, 0.0f);
+  hidden.opacity = -20.0f;
+  GaussianSet set{};
+  set.gaussians.assign(259u, hidden);
+  for (size_t i = 0; i < indices.size(); ++i) {
+    Gaussian& gaussian = set.gaussians[indices[i]];
+    gaussian = MakeGaussian({0.0f, 0.0f, 2.5f}, colors[i].x, colors[i].y, colors[i].z);
+    gaussian.opacity = 0.0f;
+  }
+  Scene scene{};
+  scene.splatSets.push_back(std::move(set));
+  UploadedSceneHandle sceneHandle{};
+  REQUIRE(harness.renderer().CreateUploadedScene(scene, sceneHandle).ok);
+
+  for (bool histograms : {false, true, false, true}) {
+    CAPTURE(histograms);
+    const RenderFrameContext frameContext = harness.FrameContext();
+    RenderInput input = MakeRenderInput(65, 65);
+    input.frameIndex = frameContext.frameIndex;
+    input.settings.collectProjectionHistograms = histograms;
+    REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, frameContext).ok);
+    OffscreenFrame frame{};
+    REQUIRE(harness.CreateOffscreenFrame(65, 65, frame).ok);
+    REQUIRE(harness.ResetCommandList().ok);
+    RenderResult result{};
+    REQUIRE(harness.renderer().Render(harness.commandList(), frame.binding, sceneHandle, input, options, frameContext, result).ok);
+    harness.QueueColorReadback(frame);
+    REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+    REQUIRE_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
+
+    const SortCountSamples samples = probe.Readback();
+    REQUIRE(samples.afterPrepare.attempted == indices.size());
+    REQUIRE(samples.afterPrepare.committed == indices.size());
+    auto visible = samples.afterPrepare.indices;
+    std::sort(visible.begin(), visible.end());
+    REQUIRE(visible == indices);
+    REQUIRE(samples.afterSort.committed == indices.size());
+    CHECK(samples.afterSort.indices == samples.afterPrepare.indices);
+
+    // Waves can reserve in any order. Each splat has alpha 0.5 at the center pixel.
+    Vec3 expected{};
+    for (uint32_t index : samples.afterPrepare.indices) {
+      const auto it = std::find(indices.begin(), indices.end(), index);
+      expected = (expected + colors[static_cast<size_t>(it - indices.begin())]) * 0.5f;
+    }
+    const std::vector<uint8_t> pixels = harness.ReadbackColor(frame);
+    REQUIRE(pixels.size() == 65u * 65u * 4u);
+    constexpr size_t center = (32u * 65u + 32u) * 4u;
+    CHECK(std::abs(pixels[center] - expected.x * 255.0f) <= 2.0f);
+    CHECK(std::abs(pixels[center + 1] - expected.y * 255.0f) <= 2.0f);
+    CHECK(std::abs(pixels[center + 2] - expected.z * 255.0f) <= 2.0f);
+  }
+  REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
 }
 
 TEST_CASE("Renderer toggles projection histograms while preserving pixels, visible counts and GPU timing") {

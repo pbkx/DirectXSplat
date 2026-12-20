@@ -418,6 +418,8 @@ Use `GetUploadedSceneGpuResources` only for a non-leasing snapshot; use `Acquire
 
 Starting at `RenderHookStage::AfterPrepare`, `GpuFrameResources::visibleCounter` contains the number of attempted sort entries at byte offset 0 and the number written at byte offset 4. Both counts are `uint32_t`. Custom sort backends use the same layout in `SortDispatchContext::visibleCounter`. The pair count and visible splat count in `sortMeta` both use the number written.
 
+Each wave reserves sort entries for its visible splats. The order of entries from different waves can vary between frames, which can affect how overlapping splats at the same depth blend.
+
 When `RenderSettings::collectProjectionHistograms` is enabled, render hooks can access the histogram data starting at `RenderHookStage::AfterPrepare`. Before that stage or when collection is disabled, `GpuFrameResources::visibleCounter` exposes only the two counts and `GpuFrameResources::projectionActiveThreads` is invalid.
 
 ## Convenience Wrappers

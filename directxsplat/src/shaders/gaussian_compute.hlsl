@@ -304,6 +304,27 @@ uint EncodeDepthKey(float depth) {
   return ~sortableAscending;
 }
 
+void WriteSortPair(bool active, uint idx, float viewDepth, uint capacity) {
+  const uint count = WaveActiveCountBits(active);
+  if (count == 0u) {
+    return;
+  }
+
+  // Count all visible lanes, even when the reservation crosses capacity.
+  const uint offset = WavePrefixCountBits(active);
+  uint base = 0u;
+  if (WaveIsFirstLane()) {
+    gVisibleCounter.InterlockedAdd(0, count, base);
+  }
+  const uint pairIndex = WaveReadLaneFirst(base) + offset;
+  if (!active || pairIndex >= capacity) {
+    return;
+  }
+
+  gOutSortKeys[pairIndex] = EncodeDepthKey(viewDepth);
+  gOutSortValues[pairIndex] = idx;
+}
+
 void Prepare(uint3 groupId, uint3 groupThreadId, bool collectHistograms) {
   if (collectHistograms) {
     if (groupThreadId.x < kProjectionSubgroupCount) {
@@ -442,19 +463,7 @@ void Prepare(uint3 groupId, uint3 groupThreadId, bool collectHistograms) {
     }
   }
 
-  if (!active) {
-    return;
-  }
-
-  uint pairIndex;
-  gVisibleCounter.InterlockedAdd(0, 1, pairIndex);
-  if (pairIndex >= gPairCapacity) {
-    return;
-  }
-
-  uint sortKey = EncodeDepthKey(viewDepth);
-  gOutSortKeys[pairIndex] = sortKey;
-  gOutSortValues[pairIndex] = idx;
+  WriteSortPair(active, idx, viewDepth, gPairCapacity);
 }
 
 [numthreads(256, 1, 1)]
@@ -514,7 +523,7 @@ RWStructuredBuffer<uint> gSortMetaValues : register(u3);
 
 [numthreads(1, 1, 1)]
 void CSBuildSortMeta(uint3 tid : SV_DispatchThreadID) {
-  // Each reservation below capacity writes exactly one sort pair.
+  // The waves fill consecutive entries up to capacity.
   uint attemptedCount = gSortMetaVisibleCounter.Load(0);
   uint pairCount = min(attemptedCount, gSortCapacity);
   gSortMetaVisibleCounter.Store(4, pairCount);

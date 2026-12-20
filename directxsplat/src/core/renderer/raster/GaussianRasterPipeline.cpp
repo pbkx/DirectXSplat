@@ -3024,6 +3024,11 @@ Status GaussianRasterPipeline::CreatePipelines() {
     return Status::Ok();
   };
 
+  // OneSweep checks for wave operations, which the prepare shaders also use.
+  oneSweep_ = std::make_unique<directxsplat::OneSweep>();
+  s = oneSweep_->Initialize(device_.Get());
+  if (!s.ok) return s;
+
   s = createComputePso(prepRootSignature_.Get(), embedded::kCSPrepare, prepPso_, "prepare");
   if (!s.ok) return s;
   s = createComputePso(prepRootSignature_.Get(), embedded::kCSPrepareWithHistograms, prepWithHistogramsPso_,
@@ -3042,10 +3047,6 @@ Status GaussianRasterPipeline::CreatePipelines() {
                        "reset with histograms");
   if (!s.ok) return s;
   s = createComputePso(finalizeRootSignature_.Get(), embedded::kCSFinalizeDrawArgs, finalizePso_, "finalize");
-  if (!s.ok) return s;
-
-  oneSweep_ = std::make_unique<directxsplat::OneSweep>();
-  s = oneSweep_->Initialize(device_.Get());
   if (!s.ok) return s;
 
   s = EnsureColorRasterPso(DXGI_FORMAT_R8G8B8A8_UNORM);
