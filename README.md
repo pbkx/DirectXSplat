@@ -76,7 +76,7 @@ Replace `garden` with another downloaded scene, such as `bicycle`, `bonsai`, `co
 
 ## Build Library
 
-CMake uses `dxc.exe` from the Windows SDK to compile the Gaussian, OneSweep, and viewer shaders. The compiled shaders are embedded in `DirectXSplat.lib`. The renderer selects the OneSweep variant for your GPU at startup. If you have `dxc.exe` installed elsewhere, pass `-DDIRECTXSPLAT_DXC_EXECUTABLE=path/to/dxc.exe` when configuring CMake.
+CMake uses `dxc.exe` from the Windows SDK to compile the Gaussian, OneSweep, and viewer shaders. The compiled shaders are embedded in `DirectXSplat.lib`, so the viewer and your application do not need a shader compiler at runtime. The renderer selects the OneSweep variant for your GPU at startup. If you have `dxc.exe` installed elsewhere, pass `-DDIRECTXSPLAT_DXC_EXECUTABLE=path/to/dxc.exe` when configuring CMake.
 
 ```powershell
 cmake -S . -B build-lib -G "Visual Studio 17 2022" -A x64 `

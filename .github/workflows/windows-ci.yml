@@ -77,7 +77,7 @@ jobs:
         run: >
           ctest --test-dir "build/core-${{ matrix.config }}"
           -C ${{ matrix.config }}
-          -R "DirectXSplatCoreTests"
+          -R "DirectXSplatCoreTests|DirectXSplatShaderTests"
           --output-on-failure
           --no-tests=error
 

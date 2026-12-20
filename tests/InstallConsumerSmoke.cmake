@@ -11,8 +11,9 @@ endif()
 set(prefix "${DIRECTXSPLAT_BUILD_DIR}/install-consumer-smoke/${DIRECTXSPLAT_CONFIG}/prefix")
 set(consumer_source "${DIRECTXSPLAT_BUILD_DIR}/install-consumer-smoke/${DIRECTXSPLAT_CONFIG}/src")
 set(consumer_build "${DIRECTXSPLAT_BUILD_DIR}/install-consumer-smoke/${DIRECTXSPLAT_CONFIG}/build")
+set(stage "${DIRECTXSPLAT_BUILD_DIR}/install-consumer-smoke/${DIRECTXSPLAT_CONFIG}/stage")
 
-file(REMOVE_RECURSE "${prefix}" "${consumer_source}" "${consumer_build}")
+file(REMOVE_RECURSE "${prefix}" "${consumer_source}" "${consumer_build}" "${stage}")
 file(MAKE_DIRECTORY "${consumer_source}")
 
 file(WRITE "${consumer_source}/CMakeLists.txt" [=[
@@ -22,18 +23,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(DirectXSplat CONFIG REQUIRED)
 get_target_property(links DirectXSplat::DirectXSplat INTERFACE_LINK_LIBRARIES)
-if(links MATCHES "dxcompiler|d3dcompiler")
+string(TOLOWER "${links}" links)
+if(links MATCHES "dxcompiler|dxil|d3dcompiler")
   message(FATAL_ERROR "Installed DirectXSplat target should not link consumers to a shader compiler")
 endif()
 add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE DirectXSplat::DirectXSplat)
-enable_testing()
-add_test(NAME consumer COMMAND consumer ${DIRECTXSPLAT_TEST_SCENE})
-if(DEFINED DIRECTXSPLAT_RUNTIME_BIN)
-  set_tests_properties(consumer PROPERTIES
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${DIRECTXSPLAT_RUNTIME_BIN}"
-  )
-endif()
+install(TARGETS consumer RUNTIME DESTINATION .)
 ]=])
 
 file(WRITE "${consumer_source}/main.cpp" [=[
@@ -122,8 +118,9 @@ if(NOT install_result EQUAL 0)
   message(FATAL_ERROR "DirectXSplat install failed")
 endif()
 
-if(EXISTS "${prefix}/bin/dxcompiler.dll" OR EXISTS "${prefix}/bin/dxil.dll")
-  message(FATAL_ERROR "DirectXSplat should not install the DXC runtime")
+file(GLOB_RECURSE compiler_dlls "${prefix}/dxcompiler.dll" "${prefix}/dxil.dll" "${prefix}/d3dcompiler*.dll")
+if(compiler_dlls)
+  message(FATAL_ERROR "DirectXSplat installed shader compiler DLLs: ${compiler_dlls}")
 endif()
 
 set(configure_command
@@ -132,17 +129,12 @@ set(configure_command
   -B "${consumer_build}"
   -G "${DIRECTXSPLAT_GENERATOR}"
   "-DCMAKE_PREFIX_PATH=${prefix}"
-  "-DDIRECTXSPLAT_RUNTIME_BIN=${prefix}/bin"
 )
 if(DIRECTXSPLAT_BUILD_TYPE)
   list(APPEND configure_command "-DCMAKE_BUILD_TYPE=${DIRECTXSPLAT_BUILD_TYPE}")
 endif()
 if(DEFINED DIRECTXSPLAT_GENERATOR_PLATFORM AND NOT DIRECTXSPLAT_GENERATOR_PLATFORM STREQUAL "")
   list(APPEND configure_command -A "${DIRECTXSPLAT_GENERATOR_PLATFORM}")
-endif()
-if(DIRECTXSPLAT_ENABLE_GPU_TESTS)
-  configure_file("${CMAKE_CURRENT_LIST_DIR}/core/tiny_ascii.ply" "${consumer_build}/tiny_ascii.ply" COPYONLY)
-  list(APPEND configure_command "-DDIRECTXSPLAT_TEST_SCENE=tiny_ascii.ply")
 endif()
 
 execute_process(
@@ -162,7 +154,26 @@ if(NOT build_result EQUAL 0)
 endif()
 
 execute_process(
-  COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${consumer_build}" -C "${DIRECTXSPLAT_CONFIG}" --output-on-failure
+  COMMAND "${CMAKE_COMMAND}" --install "${consumer_build}" --config "${DIRECTXSPLAT_CONFIG}" --prefix "${stage}"
+  COMMAND_ERROR_IS_FATAL ANY
+)
+execute_process(
+  COMMAND "${CMAKE_COMMAND}"
+    "-DDIRECTXSPLAT_LINKER=${DIRECTXSPLAT_LINKER}"
+    "-DDIRECTXSPLAT_EXECUTABLE=${stage}/consumer.exe"
+    -P "${CMAKE_CURRENT_LIST_DIR}/../cmake/CheckRuntimeImports.cmake"
+  COMMAND_ERROR_IS_FATAL ANY
+)
+
+# Run with just the consumer and its input, outside the build and install directories.
+set(scene "")
+if(DIRECTXSPLAT_ENABLE_GPU_TESTS)
+  set(scene tiny_ascii.ply)
+  configure_file("${CMAKE_CURRENT_LIST_DIR}/core/${scene}" "${stage}/${scene}" COPYONLY)
+endif()
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -E env "PATH=$ENV{SystemRoot}/System32" "${stage}/consumer.exe" ${scene}
+  WORKING_DIRECTORY "${stage}"
   RESULT_VARIABLE test_result
 )
 if(NOT test_result EQUAL 0)
