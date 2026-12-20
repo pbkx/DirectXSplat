@@ -1,8 +1,7 @@
 #include "renderer/raster/GaussianRasterPipeline.h"
-#include "EmbeddedShaders.h"
+#include "renderer/raster/GaussianShaders.h"
 
 #include <Windows.h>
-#include <d3dcompiler.h>
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +9,7 @@
 #include <exception>
 #include <limits>
 #include <new>
+#include <span>
 #include <stdexcept>
 
 #include <DirectXPackedVector.h>
@@ -211,28 +211,8 @@ uint32_t UploadedSceneBufferFormatCode(VramFormatSettings settings) {
   return (static_cast<uint32_t>(settings.rgbaFormat) << 8u) | static_cast<uint32_t>(settings.shFormat);
 }
 
-Status CompileShader(const char* sourceName,
-                     const char* source,
-                     size_t sourceSize,
-                     const char* entry,
-                     const char* profile,
-                     ComPtr<ID3DBlob>& blob) {
-  ComPtr<ID3DBlob> errorBlob;
-  UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
-#if defined(NDEBUG)
-  flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
-#endif
-  const HRESULT hr = D3DCompile(source, sourceSize, sourceName, nullptr, nullptr, entry, profile, flags, 0,
-                                blob.GetAddressOf(), errorBlob.GetAddressOf());
-  if (FAILED(hr)) {
-    std::string message = std::string("shader compile failed: ") + entry + " [" + sourceName + "]";
-    if (errorBlob != nullptr && errorBlob->GetBufferPointer() != nullptr && errorBlob->GetBufferSize() > 0) {
-      message += " : ";
-      message.append(static_cast<const char*>(errorBlob->GetBufferPointer()), errorBlob->GetBufferSize());
-    }
-    return Status::Error(std::move(message));
-  }
-  return Status::Ok();
+D3D12_SHADER_BYTECODE ShaderBytecode(std::span<const unsigned char> shader) {
+  return {shader.data(), shader.size()};
 }
 
 }
@@ -2653,19 +2633,6 @@ Status GaussianRasterPipeline::EnsureColorRasterPso(DXGI_FORMAT colorFormat) {
     return Status::Ok();
   }
 
-  ComPtr<ID3DBlob> vsBlob;
-  ComPtr<ID3DBlob> psBlob;
-  Status s = CompileShader(embedded::kGaussianRasterShaderName, embedded::kGaussianRasterShaderSource,
-                           embedded::kGaussianRasterShaderSize, "VSMainBeauty", "vs_5_1", vsBlob);
-  if (!s.ok) {
-    return s;
-  }
-  s = CompileShader(embedded::kGaussianRasterShaderName, embedded::kGaussianRasterShaderSource,
-                    embedded::kGaussianRasterShaderSize, "PSMainBeauty", "ps_5_1", psBlob);
-  if (!s.ok) {
-    return s;
-  }
-
   D3D12_BLEND_DESC blend{};
   D3D12_RENDER_TARGET_BLEND_DESC rtBlend{};
   rtBlend.BlendEnable = TRUE;
@@ -2685,8 +2652,8 @@ Status GaussianRasterPipeline::EnsureColorRasterPso(DXGI_FORMAT colorFormat) {
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
   desc.pRootSignature = rasterRootSignature_.Get();
-  desc.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
-  desc.PS = {psBlob->GetBufferPointer(), psBlob->GetBufferSize()};
+  desc.VS = ShaderBytecode(embedded::kVSMainBeauty);
+  desc.PS = ShaderBytecode(embedded::kPSMainBeauty);
   desc.BlendState = blend;
   desc.SampleMask = UINT_MAX;
   desc.RasterizerState = raster;
@@ -2712,19 +2679,6 @@ Status GaussianRasterPipeline::EnsureDepthRasterPso(DXGI_FORMAT depthFormat) {
     return Status::Ok();
   }
 
-  ComPtr<ID3DBlob> vsBlob;
-  ComPtr<ID3DBlob> psBlob;
-  Status s = CompileShader(embedded::kGaussianRasterShaderName, embedded::kGaussianRasterShaderSource,
-                           embedded::kGaussianRasterShaderSize, "VSMainDepth", "vs_5_1", vsBlob);
-  if (!s.ok) {
-    return s;
-  }
-  s = CompileShader(embedded::kGaussianRasterShaderName, embedded::kGaussianRasterShaderSource,
-                    embedded::kGaussianRasterShaderSize, "PSDepth", "ps_5_1", psBlob);
-  if (!s.ok) {
-    return s;
-  }
-
   D3D12_RASTERIZER_DESC raster{};
   raster.FillMode = D3D12_FILL_MODE_SOLID;
   raster.CullMode = D3D12_CULL_MODE_NONE;
@@ -2738,8 +2692,8 @@ Status GaussianRasterPipeline::EnsureDepthRasterPso(DXGI_FORMAT depthFormat) {
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
   desc.pRootSignature = rasterRootSignature_.Get();
-  desc.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
-  desc.PS = {psBlob->GetBufferPointer(), psBlob->GetBufferSize()};
+  desc.VS = ShaderBytecode(embedded::kVSMainDepth);
+  desc.PS = ShaderBytecode(embedded::kPSDepth);
   desc.SampleMask = UINT_MAX;
   desc.RasterizerState = raster;
   desc.DepthStencilState = depth;
@@ -2915,39 +2869,6 @@ void GaussianRasterPipeline::Transition(ID3D12GraphicsCommandList* cmd, ID3D12Re
 }
 
 Status GaussianRasterPipeline::CreatePipelines() {
-  ComPtr<ID3DBlob> prepCs;
-  ComPtr<ID3DBlob> prepWithHistogramsCs;
-  ComPtr<ID3DBlob> fillSortTailCs;
-  ComPtr<ID3DBlob> sortMetaCs;
-  ComPtr<ID3DBlob> buildSortDispatchArgsCs;
-  ComPtr<ID3DBlob> resetCs;
-  ComPtr<ID3DBlob> resetWithHistogramsCs;
-  ComPtr<ID3DBlob> finalizeCs;
-  Status s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
-                           embedded::kGaussianComputeShaderSize, "CSPrepare", "cs_5_1", prepCs);
-  if (!s.ok) return s;
-  s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
-                    embedded::kGaussianComputeShaderSize, "CSPrepareWithHistograms", "cs_5_1", prepWithHistogramsCs);
-  if (!s.ok) return s;
-  s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
-                    embedded::kGaussianComputeShaderSize, "CSFillSortTail", "cs_5_1", fillSortTailCs);
-  if (!s.ok) return s;
-  s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
-                    embedded::kGaussianComputeShaderSize, "CSBuildSortMeta", "cs_5_1", sortMetaCs);
-  if (!s.ok) return s;
-  s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
-                    embedded::kGaussianComputeShaderSize, "CSBuildOneSweepDispatchArgs", "cs_5_1", buildSortDispatchArgsCs);
-  if (!s.ok) return s;
-  s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
-                    embedded::kGaussianComputeShaderSize, "CSReset", "cs_5_1", resetCs);
-  if (!s.ok) return s;
-  s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
-                    embedded::kGaussianComputeShaderSize, "CSResetWithHistograms", "cs_5_1", resetWithHistogramsCs);
-  if (!s.ok) return s;
-  s = CompileShader(embedded::kGaussianComputeShaderName, embedded::kGaussianComputeShaderSource,
-                    embedded::kGaussianComputeShaderSize, "CSFinalizeDrawArgs", "cs_5_1", finalizeCs);
-  if (!s.ok) return s;
-
   auto createRootSignature = [&](D3D12_ROOT_PARAMETER* params, UINT paramCount,
                                  D3D12_ROOT_SIGNATURE_FLAGS flags,
                                  Microsoft::WRL::ComPtr<ID3D12RootSignature>& out,
@@ -2968,6 +2889,7 @@ Status GaussianRasterPipeline::CreatePipelines() {
     return Status::Ok();
   };
 
+  Status s;
   {
     D3D12_ROOT_PARAMETER params[6]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -3090,34 +3012,36 @@ Status GaussianRasterPipeline::CreatePipelines() {
     if (!s.ok) return s;
   }
 
-  auto createComputePso = [&](ID3D12RootSignature* rootSignature, ID3DBlob* shaderBlob,
+  auto createComputePso = [&](ID3D12RootSignature* rootSignature, std::span<const unsigned char> shader,
                               Microsoft::WRL::ComPtr<ID3D12PipelineState>& out,
                               const char* label) -> Status {
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = rootSignature;
-    desc.CS = {shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize()};
+    desc.CS = ShaderBytecode(shader);
     if (FAILED(device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(out.GetAddressOf())))) {
       return Status::Error(std::string("failed creating ") + label + " pso");
     }
     return Status::Ok();
   };
 
-  s = createComputePso(prepRootSignature_.Get(), prepCs.Get(), prepPso_, "prepare");
+  s = createComputePso(prepRootSignature_.Get(), embedded::kCSPrepare, prepPso_, "prepare");
   if (!s.ok) return s;
-  s = createComputePso(prepRootSignature_.Get(), prepWithHistogramsCs.Get(), prepWithHistogramsPso_, "prepare with histograms");
+  s = createComputePso(prepRootSignature_.Get(), embedded::kCSPrepareWithHistograms, prepWithHistogramsPso_,
+                       "prepare with histograms");
   if (!s.ok) return s;
-  s = createComputePso(fillSortTailRootSignature_.Get(), fillSortTailCs.Get(), fillSortTailPso_, "fill sort tail");
+  s = createComputePso(fillSortTailRootSignature_.Get(), embedded::kCSFillSortTail, fillSortTailPso_, "fill sort tail");
   if (!s.ok) return s;
-  s = createComputePso(sortMetaRootSignature_.Get(), sortMetaCs.Get(), sortMetaPso_, "sort meta");
+  s = createComputePso(sortMetaRootSignature_.Get(), embedded::kCSBuildSortMeta, sortMetaPso_, "sort meta");
   if (!s.ok) return s;
-  s = createComputePso(buildSortDispatchArgsRootSignature_.Get(), buildSortDispatchArgsCs.Get(), buildSortDispatchArgsPso_,
-                       "build sort dispatch args");
+  s = createComputePso(buildSortDispatchArgsRootSignature_.Get(), embedded::kCSBuildOneSweepDispatchArgs,
+                       buildSortDispatchArgsPso_, "build sort dispatch args");
   if (!s.ok) return s;
-  s = createComputePso(finalizeRootSignature_.Get(), resetCs.Get(), resetPso_, "reset");
+  s = createComputePso(finalizeRootSignature_.Get(), embedded::kCSReset, resetPso_, "reset");
   if (!s.ok) return s;
-  s = createComputePso(finalizeRootSignature_.Get(), resetWithHistogramsCs.Get(), resetWithHistogramsPso_, "reset with histograms");
+  s = createComputePso(finalizeRootSignature_.Get(), embedded::kCSResetWithHistograms, resetWithHistogramsPso_,
+                       "reset with histograms");
   if (!s.ok) return s;
-  s = createComputePso(finalizeRootSignature_.Get(), finalizeCs.Get(), finalizePso_, "finalize");
+  s = createComputePso(finalizeRootSignature_.Get(), embedded::kCSFinalizeDrawArgs, finalizePso_, "finalize");
   if (!s.ok) return s;
 
   oneSweep_ = std::make_unique<directxsplat::OneSweep>();

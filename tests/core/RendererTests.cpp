@@ -4,7 +4,6 @@
 #include <Windows.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
-#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
@@ -15,12 +14,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <future>
 #include <stdexcept>
 #include <sstream>
+#include <utility>
 #include <vector>
 
+#include "CSCaptureSortCounts.h"
 #include "directxsplat/context.h"
 #include "directxsplat/extensions.h"
 #include "directxsplat/gpu_resources.h"
@@ -33,6 +33,7 @@
 #include "directxsplat/vram_format.h"
 #include "renderer/RendererLimits.h"
 #include "renderer/raster/GaussianRasterPipeline.h"
+#include "renderer/raster/GaussianShaders.h"
 
 namespace directxsplat {
 namespace {
@@ -42,14 +43,17 @@ using Microsoft::WRL::ComPtr;
 constexpr float kShC0 = 0.28209479177387814f;
 constexpr float kShC1 = 0.4886025119029199f;
 
-struct OffscreenFrame {
-  ComPtr<ID3D12Resource> colorTexture;
-  ComPtr<ID3D12Resource> colorReadback;
-  ComPtr<ID3D12DescriptorHeap> rtvHeap;
-  D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+struct OffscreenTarget {
+  ComPtr<ID3D12Resource> texture;
+  ComPtr<ID3D12Resource> readback;
+  ComPtr<ID3D12DescriptorHeap> heap;
+  D3D12_CPU_DESCRIPTOR_HANDLE view{};
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-  uint32_t width = 0;
-  uint32_t height = 0;
+};
+
+struct OffscreenFrame {
+  OffscreenTarget color;
+  OffscreenTarget depth;
   RenderTargetBinding binding{};
 };
 
@@ -279,11 +283,8 @@ class RenderHarness {
     return context;
   }
 
-  Status CreateOffscreenFrame(uint32_t width, uint32_t height, OffscreenFrame& out) {
-    out = {};
-    out.width = width;
-    out.height = height;
-
+  Status CreateOffscreenTarget(uint32_t width, uint32_t height, DXGI_FORMAT format, OffscreenTarget& out) {
+    const bool depth = format == DXGI_FORMAT_D32_FLOAT;
     D3D12_HEAP_PROPERTIES heapProps{};
     heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
     heapProps.CreationNodeMask = 1;
@@ -295,44 +296,45 @@ class RenderHarness {
     desc.Height = height;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = format;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    desc.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
     D3D12_CLEAR_VALUE clearValue{};
     clearValue.Format = desc.Format;
-    clearValue.Color[0] = 0.0f;
-    clearValue.Color[1] = 0.0f;
-    clearValue.Color[2] = 0.0f;
-    clearValue.Color[3] = 1.0f;
+    if (depth) {
+      clearValue.DepthStencil.Depth = 1.0f;
+    } else {
+      clearValue.Color[3] = 1.0f;
+    }
 
     HRESULT hr = device_->CreateCommittedResource(&heapProps,
                                                   D3D12_HEAP_FLAG_NONE,
                                                   &desc,
                                                   D3D12_RESOURCE_STATE_COMMON,
                                                   &clearValue,
-                                                  IID_PPV_ARGS(out.colorTexture.GetAddressOf()));
+                                                  IID_PPV_ARGS(out.texture.GetAddressOf()));
     if (FAILED(hr)) {
-      return Status::Error("failed creating offscreen color texture");
+      return Status::Error("failed creating offscreen texture");
     }
 
-    D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
-    rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rtvHeapDesc.NumDescriptors = 1;
-    hr = device_->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(out.rtvHeap.GetAddressOf()));
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.Type = depth ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heapDesc.NumDescriptors = 1;
+    hr = device_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(out.heap.GetAddressOf()));
     if (FAILED(hr)) {
-      return Status::Error("failed creating RTV heap");
+      return Status::Error("failed creating offscreen descriptor heap");
     }
-    out.rtv = out.rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    device_->CreateRenderTargetView(out.colorTexture.Get(), nullptr, out.rtv);
+    out.view = out.heap->GetCPUDescriptorHandleForHeapStart();
+    if (depth) {
+      device_->CreateDepthStencilView(out.texture.Get(), nullptr, out.view);
+    } else {
+      device_->CreateRenderTargetView(out.texture.Get(), nullptr, out.view);
+    }
 
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-    UINT rows = 0;
-    UINT64 rowBytes = 0;
     UINT64 totalBytes = 0;
-    device_->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &rows, &rowBytes, &totalBytes);
-    out.footprint = footprint;
+    device_->GetCopyableFootprints(&desc, 0, 1, 0, &out.footprint, nullptr, nullptr, &totalBytes);
 
     D3D12_HEAP_PROPERTIES readbackHeapProps{};
     readbackHeapProps.Type = D3D12_HEAP_TYPE_READBACK;
@@ -353,14 +355,35 @@ class RenderHarness {
                                           &readbackDesc,
                                           D3D12_RESOURCE_STATE_COPY_DEST,
                                           nullptr,
-                                          IID_PPV_ARGS(out.colorReadback.GetAddressOf()));
+                                          IID_PPV_ARGS(out.readback.GetAddressOf()));
     if (FAILED(hr)) {
-      return Status::Error("failed creating color readback buffer");
+      return Status::Error("failed creating readback buffer");
     }
+    return Status::Ok();
+  }
 
-    out.binding.colorTarget = out.colorTexture.Get();
-    out.binding.colorRtv = out.rtv;
-    out.binding.colorFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+  Status CreateOffscreenFrame(uint32_t width, uint32_t height, OffscreenFrame& out,
+                              DXGI_FORMAT colorFormat = DXGI_FORMAT_R8G8B8A8_UNORM, bool outputDepth = false) {
+    out = {};
+    Status status = CreateOffscreenTarget(width, height, colorFormat, out.color);
+    if (!status.ok) {
+      return status;
+    }
+    if (outputDepth) {
+      status = CreateOffscreenTarget(width, height, DXGI_FORMAT_D32_FLOAT, out.depth);
+      if (!status.ok) {
+        return status;
+      }
+      out.binding.depthTarget = out.depth.texture.Get();
+      out.binding.depthDsv = out.depth.view;
+      out.binding.depthFormat = DXGI_FORMAT_D32_FLOAT;
+      out.binding.depthStateBefore = D3D12_RESOURCE_STATE_COMMON;
+      out.binding.depthStateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      out.binding.clearDepth = true;
+    }
+    out.binding.colorTarget = out.color.texture.Get();
+    out.binding.colorRtv = out.color.view;
+    out.binding.colorFormat = colorFormat;
     out.binding.colorStateBefore = D3D12_RESOURCE_STATE_COMMON;
     out.binding.colorStateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     out.binding.transitionMode = ResourceTransitionMode::LibraryManaged;
@@ -382,39 +405,49 @@ class RenderHarness {
     return Status::Ok();
   }
 
-  void QueueColorReadback(ID3D12GraphicsCommandList* commandList, const OffscreenFrame& frame) {
+  void QueueReadback(ID3D12GraphicsCommandList* commandList, const OffscreenTarget& target) {
     D3D12_TEXTURE_COPY_LOCATION src{};
-    src.pResource = frame.colorTexture.Get();
+    src.pResource = target.texture.Get();
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.SubresourceIndex = 0;
 
     D3D12_TEXTURE_COPY_LOCATION dst{};
-    dst.pResource = frame.colorReadback.Get();
+    dst.pResource = target.readback.Get();
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    dst.PlacedFootprint = frame.footprint;
+    dst.PlacedFootprint = target.footprint;
 
     commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  }
+
+  void QueueColorReadback(ID3D12GraphicsCommandList* commandList, const OffscreenFrame& frame) {
+    QueueReadback(commandList, frame.color);
   }
 
   void QueueColorReadback(const OffscreenFrame& frame) {
     QueueColorReadback(commandList_.Get(), frame);
   }
 
-  std::vector<uint8_t> ReadbackColor(const OffscreenFrame& frame) const {
-    std::vector<uint8_t> pixels(static_cast<size_t>(frame.width) * frame.height * 4u, 0u);
+  template <typename T>
+  std::vector<T> ReadbackPixels(const OffscreenTarget& target) const {
+    static_assert(sizeof(T) == 1 || sizeof(T) == 4);
+    const auto& footprint = target.footprint.Footprint;
+    const size_t rowBytes = static_cast<size_t>(footprint.Width) * 4u;
+    std::vector<T> pixels(rowBytes * footprint.Height / sizeof(T));
     void* mapped = nullptr;
-    const HRESULT hr = frame.colorReadback->Map(0, nullptr, &mapped);
+    const HRESULT hr = target.readback->Map(0, nullptr, &mapped);
     if (FAILED(hr) || mapped == nullptr) {
       return {};
     }
-    const uint8_t* src = reinterpret_cast<const uint8_t*>(mapped);
-    for (uint32_t y = 0; y < frame.height; ++y) {
-      std::memcpy(pixels.data() + static_cast<size_t>(y) * frame.width * 4u,
-                  src + static_cast<size_t>(y) * frame.footprint.Footprint.RowPitch,
-                  static_cast<size_t>(frame.width) * 4u);
+    const uint8_t* src = static_cast<const uint8_t*>(mapped);
+    for (uint32_t y = 0; y < footprint.Height; ++y) {
+      std::memcpy(pixels.data() + y * rowBytes / sizeof(T), src + static_cast<size_t>(y) * footprint.RowPitch, rowBytes);
     }
-    frame.colorReadback->Unmap(0, nullptr);
+    target.readback->Unmap(0, nullptr);
     return pixels;
+  }
+
+  std::vector<uint8_t> ReadbackColor(const OffscreenFrame& frame) const {
+    return ReadbackPixels<uint8_t>(frame.color);
   }
 
   HRESULT DeviceRemovedReason() const {
@@ -517,25 +550,16 @@ struct SortCountSamples {
 class SortCountProbe final : public ISortBackend {
  public:
   void Initialize(ID3D12Device* device) {
-    const std::filesystem::path source = std::filesystem::path(DIRECTXSPLAT_TEST_ASSET_DIR) / "SortCounts.hlsl";
-    auto createPipeline = [&](const char* entry, ComPtr<ID3D12PipelineState>& pso) {
-      ComPtr<ID3DBlob> shader;
-      ComPtr<ID3DBlob> errors;
-      const HRESULT hr = D3DCompileFromFile(source.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, "cs_5_1",
-                                            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                                            shader.GetAddressOf(), errors.GetAddressOf());
-      REQUIRE_MESSAGE(SUCCEEDED(hr), (errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : entry));
-      if (root_ == nullptr) {
-        REQUIRE(SUCCEEDED(device->CreateRootSignature(0, shader->GetBufferPointer(), shader->GetBufferSize(),
-                                                       IID_PPV_ARGS(root_.GetAddressOf()))));
-      }
+    REQUIRE(SUCCEEDED(device->CreateRootSignature(0, kCSCaptureSortCounts, sizeof(kCSCaptureSortCounts),
+                                                 IID_PPV_ARGS(root_.GetAddressOf()))));
+    auto createPipeline = [&](const auto& shader, ComPtr<ID3D12PipelineState>& pso) {
       D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
       desc.pRootSignature = root_.Get();
-      desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+      desc.CS = {shader, sizeof(shader)};
       REQUIRE(SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf()))));
     };
-    createPipeline("CSCaptureSortCounts", capturePso_);
-    createPipeline("CSBuildSortMeta", sortMetaPso_);
+    createPipeline(kCSCaptureSortCounts, capturePso_);
+    createPipeline(embedded::kCSBuildSortMeta, sortMetaPso_);
 
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1628,6 +1652,49 @@ TEST_CASE("Renderer final render path works") {
   REQUIRE_FALSE(pixels.empty());
   CHECK(CountNonZeroPixels(pixels) > 0u);
 
+  REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
+}
+
+TEST_CASE("Renderer writes color and depth on first use and reuse of the same target formats") {
+  RenderHarness harness;
+  const Status init = harness.Initialize();
+  REQUIRE_MESSAGE(init.ok, init.message);
+
+  UploadedSceneHandle sceneHandle{};
+  REQUIRE(harness.renderer().CreateUploadedScene(MakeTinyScene(), sceneHandle).ok);
+  RenderInput input = MakeRenderInput(64, 64);
+  input.settings.outputDepth = true;
+
+  auto render = [&]() {
+    const RenderFrameContext frameContext = harness.FrameContext();
+    RenderPreparationResult preparation{};
+    REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, frameContext, &preparation).ok);
+
+    // The renderer creates the RGBA pipeline at initialization. Request a new color format and a depth target.
+    OffscreenFrame frame{};
+    REQUIRE(harness.CreateOffscreenFrame(64, 64, frame, DXGI_FORMAT_B8G8R8A8_UNORM, true).ok);
+    REQUIRE(harness.ResetCommandList().ok);
+    RenderResult result{};
+    REQUIRE(harness.renderer().Render(harness.commandList(), frame.binding, sceneHandle, input, frameContext, result).ok);
+    harness.QueueColorReadback(frame);
+    harness.QueueReadback(harness.commandList(), frame.depth);
+    REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+    CHECK(result.resources.depthOutput == DepthOutputKind::ApproximateSplatDepth);
+    auto color = harness.ReadbackColor(frame);
+    auto depth = harness.ReadbackPixels<float>(frame.depth);
+    REQUIRE(color.size() == 64u * 64u * 4u);
+    REQUIRE(depth.size() == 64u * 64u);
+    CHECK(CountNonZeroPixels(color) > 0u);
+    CHECK(depth.front() == 1.0f);
+    const Vec4 nearest = Mul(input.proj, Vec4{-0.2f, 0.0f, 2.5f, 1.0f});
+    CHECK(depth[32u * 64u + 32u] == doctest::Approx(nearest.z / nearest.w));
+    return std::make_pair(std::move(color), std::move(depth));
+  };
+
+  const auto [firstColor, firstDepth] = render();
+  const auto [secondColor, secondDepth] = render();
+  CHECK(firstColor == secondColor);
+  CHECK(firstDepth == secondDepth);
   REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
 }
 

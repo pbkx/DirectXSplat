@@ -2,14 +2,6 @@ if(NOT DEFINED OUTPUT)
   message(FATAL_ERROR "OUTPUT is required")
 endif()
 
-if(NOT DEFINED COMPUTE_INPUT)
-  message(FATAL_ERROR "COMPUTE_INPUT is required")
-endif()
-
-if(NOT DEFINED RASTER_INPUT)
-  message(FATAL_ERROR "RASTER_INPUT is required")
-endif()
-
 if(NOT DEFINED ONESWEEP_INPUT)
   message(FATAL_ERROR "ONESWEEP_INPUT is required")
 endif()
@@ -37,8 +29,6 @@ get_filename_component(OUTPUT_DIR "${OUTPUT}" DIRECTORY)
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 
 file(WRITE "${OUTPUT}" "#pragma once\n\n#include <cstddef>\n\nnamespace directxsplat::embedded {\n\n")
-append_embedded("GaussianComputeShader" "${COMPUTE_INPUT}")
-append_embedded("GaussianRasterShader" "${RASTER_INPUT}")
 append_embedded("OneSweepShader" "${ONESWEEP_INPUT}")
 append_embedded("SweepCommonShader" "${SWEEP_COMMON_INPUT}")
 append_embedded("SortCommonShader" "${SORT_COMMON_INPUT}")

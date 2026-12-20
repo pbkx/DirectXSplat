@@ -24,7 +24,7 @@ find_package(DirectXSplat CONFIG REQUIRED)
 add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE DirectXSplat::DirectXSplat)
 enable_testing()
-add_test(NAME consumer COMMAND consumer)
+add_test(NAME consumer COMMAND consumer ${DIRECTXSPLAT_TEST_SCENE})
 if(DEFINED DIRECTXSPLAT_RUNTIME_BIN)
   set_tests_properties(consumer PROPERTIES
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${DIRECTXSPLAT_RUNTIME_BIN}"
@@ -39,7 +39,25 @@ file(WRITE "${consumer_source}/main.cpp" [=[
 #include <directxsplat/io.h>
 #include <directxsplat/renderer.h>
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1) {
+    const auto splats = directxsplat::LoadFromPly(argv[1]);
+    if (!splats.ok()) {
+      return 1;
+    }
+    const auto cameras = directxsplat::MakeOrbitCameraSet(splats.value, 1, 64, 64);
+    if (cameras.cameras.empty()) {
+      return 1;
+    }
+    directxsplat::DrawOptions options{};
+    options.width = 64;
+    options.height = 64;
+    const auto image = directxsplat::Draw(splats.value, cameras.cameras.front(), options);
+    if (!image.ok() || image.value.pixels.size() != 64u * 64u * 4u) {
+      return 1;
+    }
+  }
+
   directxsplat::D3D12Context context{};
   directxsplat::Renderer renderer{};
   directxsplat::RendererConfig rendererConfig{};
@@ -108,8 +126,15 @@ set(configure_command
   "-DCMAKE_PREFIX_PATH=${prefix}"
   "-DDIRECTXSPLAT_RUNTIME_BIN=${prefix}/bin"
 )
+if(DIRECTXSPLAT_BUILD_TYPE)
+  list(APPEND configure_command "-DCMAKE_BUILD_TYPE=${DIRECTXSPLAT_BUILD_TYPE}")
+endif()
 if(DEFINED DIRECTXSPLAT_GENERATOR_PLATFORM AND NOT DIRECTXSPLAT_GENERATOR_PLATFORM STREQUAL "")
   list(APPEND configure_command -A "${DIRECTXSPLAT_GENERATOR_PLATFORM}")
+endif()
+if(DIRECTXSPLAT_ENABLE_GPU_TESTS)
+  configure_file("${CMAKE_CURRENT_LIST_DIR}/core/tiny_ascii.ply" "${consumer_build}/tiny_ascii.ply" COPYONLY)
+  list(APPEND configure_command "-DDIRECTXSPLAT_TEST_SCENE=tiny_ascii.ply")
 endif()
 
 execute_process(

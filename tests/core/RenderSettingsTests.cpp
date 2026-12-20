@@ -1,24 +1,37 @@
 #include <doctest/doctest.h>
 
 #include <d3d12shader.h>
-#include <d3dcompiler.h>
+#include <dxcapi.h>
 #include <wrl/client.h>
 
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <string>
 
 #include "directxsplat/settings.h"
+#include "renderer/raster/GaussianShaders.h"
 
 namespace directxsplat {
 namespace {
+
+using Microsoft::WRL::ComPtr;
 
 std::string ReadTextFile(const std::filesystem::path& path) {
   std::ifstream file(path, std::ios::binary);
   std::ostringstream out;
   out << file.rdbuf();
   return out.str();
+}
+
+D3D12_SHADER_DESC ReflectShader(IDxcUtils* utils, std::span<const unsigned char> shader) {
+  const DxcBuffer buffer{shader.data(), shader.size(), DXC_CP_ACP};
+  ComPtr<ID3D12ShaderReflection> reflection;
+  REQUIRE(SUCCEEDED(utils->CreateReflection(&buffer, IID_PPV_ARGS(reflection.GetAddressOf()))));
+  D3D12_SHADER_DESC desc{};
+  REQUIRE(SUCCEEDED(reflection->GetDesc(&desc)));
+  return desc;
 }
 
 }
@@ -43,35 +56,56 @@ TEST_CASE("RenderSettings defaults match UI defaults") {
   CHECK_FALSE(settings.collectProjectionHistograms);
 }
 
-TEST_CASE("Projection reserves each sort pair once and skips histogram work by default") {
-  const std::filesystem::path root = std::filesystem::path(DIRECTXSPLAT_TEST_ASSET_DIR).parent_path().parent_path();
-  const std::string compute =
-      ReadTextFile(root / "directxsplat" / "src" / "shaders" / "gaussian_compute.hlsl");
-  REQUIRE_FALSE(compute.empty());
+TEST_CASE("Embedded Gaussian shaders validate as Shader Model 6.0") {
+  ComPtr<IDxcUtils> utils;
+  REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()))));
+  ComPtr<IDxcValidator> validator;
+  REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcValidator, IID_PPV_ARGS(validator.GetAddressOf()))));
 
-  auto reflect = [&](const char* entry) {
-    CAPTURE(entry);
-    Microsoft::WRL::ComPtr<ID3DBlob> shader;
-    Microsoft::WRL::ComPtr<ID3DBlob> errors;
-    const HRESULT hr = D3DCompile(compute.data(), compute.size(), nullptr, nullptr, nullptr, entry, "cs_5_1",
-                                  D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                                  shader.GetAddressOf(), errors.GetAddressOf());
-    REQUIRE_MESSAGE(SUCCEEDED(hr), (errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : entry));
-    Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
-    REQUIRE(SUCCEEDED(D3DReflect(shader->GetBufferPointer(), shader->GetBufferSize(), IID_PPV_ARGS(reflection.GetAddressOf()))));
-    D3D12_SHADER_DESC desc{};
-    REQUIRE(SUCCEEDED(reflection->GetDesc(&desc)));
-    return desc;
+  auto validate = [&](std::span<const unsigned char> shader, D3D12_SHADER_VERSION_TYPE stage) {
+    ComPtr<IDxcBlobEncoding> blob;
+    REQUIRE(SUCCEEDED(utils->CreateBlobFromPinned(shader.data(), static_cast<UINT32>(shader.size()), DXC_CP_ACP,
+                                                  blob.GetAddressOf())));
+    ComPtr<IDxcOperationResult> result;
+    REQUIRE(SUCCEEDED(validator->Validate(blob.Get(), DxcValidatorFlags_Default, result.GetAddressOf())));
+    HRESULT status = E_FAIL;
+    REQUIRE(SUCCEEDED(result->GetStatus(&status)));
+    REQUIRE(SUCCEEDED(status));
+
+    const D3D12_SHADER_DESC desc = ReflectShader(utils.Get(), shader);
+    CHECK(D3D12_SHVER_GET_TYPE(desc.Version) == stage);
+    CHECK(D3D12_SHVER_GET_MAJOR(desc.Version) == 6u);
+    CHECK(D3D12_SHVER_GET_MINOR(desc.Version) == 0u);
   };
 
-  const D3D12_SHADER_DESC prepare = reflect("CSPrepare");
-  const D3D12_SHADER_DESC prepareWithHistograms = reflect("CSPrepareWithHistograms");
+  validate(embedded::kCSPrepare, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kCSPrepareWithHistograms, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kCSFillSortTail, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kCSBuildSortMeta, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kCSBuildOneSweepDispatchArgs, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kCSReset, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kCSResetWithHistograms, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kCSFinalizeDrawArgs, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kVSMainBeauty, D3D12_SHVER_VERTEX_SHADER);
+  validate(embedded::kPSMainBeauty, D3D12_SHVER_PIXEL_SHADER);
+  validate(embedded::kVSMainDepth, D3D12_SHVER_VERTEX_SHADER);
+  validate(embedded::kPSDepth, D3D12_SHVER_PIXEL_SHADER);
+}
+
+TEST_CASE("Projection reserves each sort pair once and skips histogram work by default") {
+  ComPtr<IDxcUtils> utils;
+  REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()))));
+  const auto prepare = ReflectShader(utils.Get(), embedded::kCSPrepare);
+  const auto prepareWithHistograms = ReflectShader(utils.Get(), embedded::kCSPrepareWithHistograms);
+  const auto sortMeta = ReflectShader(utils.Get(), embedded::kCSBuildSortMeta);
+  const auto reset = ReflectShader(utils.Get(), embedded::kCSReset);
+  const auto resetWithHistograms = ReflectShader(utils.Get(), embedded::kCSResetWithHistograms);
   CHECK(prepare.cInterlockedInstructions == 1u);
-  CHECK(reflect("CSBuildSortMeta").cInterlockedInstructions == 0u);
+  CHECK(sortMeta.cInterlockedInstructions == 0u);
   CHECK(prepare.cBarrierInstructions == 0u);
   CHECK(prepareWithHistograms.cBarrierInstructions == 2u);
   CHECK(prepareWithHistograms.cInterlockedInstructions == prepare.cInterlockedInstructions + 3u);
-  CHECK(reflect("CSReset").cTextureStoreInstructions < reflect("CSResetWithHistograms").cTextureStoreInstructions);
+  CHECK(reset.cTextureStoreInstructions < resetWithHistograms.cTextureStoreInstructions);
 }
 
 TEST_CASE("Shaders expose render settings constants") {

@@ -76,6 +76,8 @@ Replace `garden` with another downloaded scene, such as `bicycle`, `bonsai`, `co
 
 ## Build Library
 
+CMake uses `dxc.exe` from the Windows SDK to compile the Gaussian shaders for Shader Model 6.0. The compiled shaders are embedded in `DirectXSplat.lib`. If you have `dxc.exe` installed elsewhere, pass `-DDIRECTXSPLAT_DXC_EXECUTABLE=path/to/dxc.exe` when configuring CMake.
+
 ```powershell
 cmake -S . -B build-lib -G "Visual Studio 17 2022" -A x64 `
   -DDIRECTXSPLAT_BUILD_EXAMPLES=OFF `

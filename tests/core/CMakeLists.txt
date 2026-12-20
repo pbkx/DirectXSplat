@@ -14,6 +14,7 @@ target_include_directories(DirectXSplatCoreTests
   PRIVATE
     ${PROJECT_SOURCE_DIR}/directxsplat/src
     ${PROJECT_SOURCE_DIR}/directxsplat/src/core
+    ${PROJECT_BINARY_DIR}/directxsplat/generated/$<CONFIG>
 )
 target_compile_definitions(DirectXSplatCoreTests PRIVATE DIRECTXSPLAT_TEST_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(DirectXSplatCoreTests PRIVATE cxx_std_20)
@@ -32,14 +33,17 @@ if(DIRECTXSPLAT_ENABLE_GPU_TESTS)
   add_executable(DirectXSplatRendererTests
     RendererTests.cpp
   )
+  directxsplat_compile_shader(DirectXSplatRendererTests "${CMAKE_CURRENT_SOURCE_DIR}/SortCounts.hlsl"
+    CSCaptureSortCounts cs_6_0 "${PROJECT_SOURCE_DIR}/directxsplat/src/shaders/gaussian_compute.hlsl")
 
   target_link_libraries(DirectXSplatRendererTests PRIVATE DirectXSplat::DirectXSplat doctest::doctest)
   target_include_directories(DirectXSplatRendererTests
     PRIVATE
       ${PROJECT_SOURCE_DIR}/directxsplat/src
       ${PROJECT_SOURCE_DIR}/directxsplat/src/core
+      ${PROJECT_BINARY_DIR}/directxsplat/generated/$<CONFIG>
+      ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>
   )
-  target_compile_definitions(DirectXSplatRendererTests PRIVATE DIRECTXSPLAT_TEST_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   target_compile_features(DirectXSplatRendererTests PRIVATE cxx_std_20)
 
   if(COMMAND directxsplat_apply_project_warnings)

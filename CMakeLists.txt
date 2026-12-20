@@ -66,6 +66,29 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 include(FetchContent)
 
+function(directxsplat_compile_shader target_name source entry profile)
+  set(output_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>")
+  set(header "${output_dir}/${entry}.h")
+  get_filename_component(dxc_dir "${DIRECTXSPLAT_DXC_EXECUTABLE}" DIRECTORY)
+  set(compiler_files "${DIRECTXSPLAT_DXC_EXECUTABLE}")
+  foreach(dll IN ITEMS dxcompiler.dll dxil.dll)
+    if(EXISTS "${dxc_dir}/${dll}")
+      list(APPEND compiler_files "${dxc_dir}/${dll}")
+    endif()
+  endforeach()
+
+  add_custom_command(
+    OUTPUT "${header}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${output_dir}"
+    COMMAND "${DIRECTXSPLAT_DXC_EXECUTABLE}" -nologo -Ges -WX -HV 2018 "$<IF:$<CONFIG:Debug>,-O1,-O3>"
+      -T "${profile}" -E "${entry}" -Vn "k${entry}" -Fh "${header}" "${source}"
+    DEPENDS "${source}" ${compiler_files} ${ARGN}
+    COMMENT "Compiling ${entry} (${profile})"
+    VERBATIM
+  )
+  target_sources(${target_name} PRIVATE "${header}")
+endfunction()
+
 function(directxsplat_stage_dxc_runtime target_name)
   get_property(_dxcompiler GLOBAL PROPERTY DIRECTXSPLAT_DXCOMPILER_DLL)
   get_property(_dxil GLOBAL PROPERTY DIRECTXSPLAT_DXIL_DLL)

@@ -79,6 +79,15 @@ endforeach()
 set_property(GLOBAL PROPERTY DIRECTXSPLAT_DXCOMPILER_DLL "${DIRECTXSPLAT_DXCOMPILER_DLL}")
 set_property(GLOBAL PROPERTY DIRECTXSPLAT_DXIL_DLL "${DIRECTXSPLAT_DXIL_DLL}")
 
+get_filename_component(DIRECTXSPLAT_DXC_RUNTIME_DIR "${DIRECTXSPLAT_DXCOMPILER_DLL}" DIRECTORY)
+find_program(DIRECTXSPLAT_DXC_EXECUTABLE NAMES dxc
+  HINTS
+    "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/${DIRECTXSPLAT_ARCH_DIR}"
+    "${DIRECTXSPLAT_DXC_RUNTIME_DIR}"
+  DOC "DirectX Shader Compiler used to build the Gaussian shaders"
+  REQUIRED
+)
+
 file(GLOB_RECURSE DIRECTXSPLAT_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
 list(REMOVE_ITEM DIRECTXSPLAT_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/app/main.cpp)
 
@@ -117,19 +126,16 @@ add_custom_command(
   OUTPUT ${DIRECTXSPLAT_EMBEDDED_SHADER_HEADER}
   COMMAND ${CMAKE_COMMAND}
     -DOUTPUT=${DIRECTXSPLAT_EMBEDDED_SHADER_HEADER}
-    -DCOMPUTE_INPUT=${DIRECTXSPLAT_SHADER_DIR}/gaussian_compute.hlsl
-    -DRASTER_INPUT=${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl
     -DONESWEEP_INPUT=${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/OneSweep.hlsl
     -DSWEEP_COMMON_INPUT=${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SweepCommon.hlsl
     -DSORT_COMMON_INPUT=${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SortCommon.hlsl
     -P ${DIRECTXSPLAT_CMAKE_DIR}/GenerateEmbeddedShaders.cmake
   DEPENDS
     ${DIRECTXSPLAT_CMAKE_DIR}/GenerateEmbeddedShaders.cmake
-    ${DIRECTXSPLAT_SHADER_DIR}/gaussian_compute.hlsl
-    ${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl
     ${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/OneSweep.hlsl
     ${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SweepCommon.hlsl
     ${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SortCommon.hlsl
+  VERBATIM
 )
 
 list(APPEND DIRECTXSPLAT_SOURCES ${DIRECTXSPLAT_EMBEDDED_SHADER_HEADER})
@@ -137,6 +143,17 @@ list(APPEND DIRECTXSPLAT_SOURCES ${DIRECTXSPLAT_EMBEDDED_SHADER_HEADER})
 add_library(directxsplat STATIC ${DIRECTXSPLAT_SOURCES})
 add_library(directxsplat::directxsplat ALIAS directxsplat)
 add_library(DirectXSplat::DirectXSplat ALIAS directxsplat)
+
+foreach(entry IN ITEMS CSPrepare CSPrepareWithHistograms CSFillSortTail CSBuildSortMeta
+                       CSBuildOneSweepDispatchArgs CSReset CSResetWithHistograms CSFinalizeDrawArgs)
+  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_compute.hlsl" ${entry} cs_6_0)
+endforeach()
+foreach(entry IN ITEMS VSMainBeauty VSMainDepth)
+  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl" ${entry} vs_6_0)
+endforeach()
+foreach(entry IN ITEMS PSMainBeauty PSDepth)
+  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl" ${entry} ps_6_0)
+endforeach()
 
 set_target_properties(directxsplat PROPERTIES
   OUTPUT_NAME DirectXSplat
@@ -158,6 +175,7 @@ target_include_directories(directxsplat
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_BINARY_DIR}/generated
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>
 )
 
 target_include_directories(directxsplat SYSTEM
