@@ -8,6 +8,7 @@
 #include <string>
 
 #include "directxsplat/settings.h"
+#include "renderer/RendererLimits.h"
 #include "renderer/raster/GaussianShaders.h"
 
 namespace directxsplat {
@@ -78,6 +79,8 @@ TEST_CASE("Embedded Gaussian shaders validate as Shader Model 6.0") {
 
   validate(embedded::kCSPrepare, D3D12_SHVER_COMPUTE_SHADER);
   validate(embedded::kCSPrepareWithHistograms, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kCSPrepareRaster, D3D12_SHVER_COMPUTE_SHADER);
+  validate(embedded::kCSPrepareRasterWithHistograms, D3D12_SHVER_COMPUTE_SHADER);
   validate(embedded::kCSFillSortTail, D3D12_SHVER_COMPUTE_SHADER);
   validate(embedded::kCSBuildSortMeta, D3D12_SHVER_COMPUTE_SHADER);
   validate(embedded::kCSBuildOneSweepDispatchArgs, D3D12_SHVER_COMPUTE_SHADER);
@@ -85,24 +88,30 @@ TEST_CASE("Embedded Gaussian shaders validate as Shader Model 6.0") {
   validate(embedded::kCSResetWithHistograms, D3D12_SHVER_COMPUTE_SHADER);
   validate(embedded::kCSFinalizeDrawArgs, D3D12_SHVER_COMPUTE_SHADER);
   validate(embedded::kVSMainBeauty, D3D12_SHVER_VERTEX_SHADER);
+  validate(embedded::kVSProjectedBeauty, D3D12_SHVER_VERTEX_SHADER);
   validate(embedded::kPSMainBeauty, D3D12_SHVER_PIXEL_SHADER);
   validate(embedded::kVSMainDepth, D3D12_SHVER_VERTEX_SHADER);
+  validate(embedded::kVSProjectedDepth, D3D12_SHVER_VERTEX_SHADER);
   validate(embedded::kPSDepth, D3D12_SHVER_PIXEL_SHADER);
 }
 
 TEST_CASE("Projection reserves sort entries per wave and skips histogram work by default") {
   ComPtr<IDxcUtils> utils;
   REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()))));
-  const auto prepare = ReflectShader(utils.Get(), embedded::kCSPrepare, D3D_SHADER_REQUIRES_WAVE_OPS);
-  const auto prepareWithHistograms = ReflectShader(utils.Get(), embedded::kCSPrepareWithHistograms, D3D_SHADER_REQUIRES_WAVE_OPS);
+  auto checkPrepare = [&](const auto& shader, const auto& withHistograms) {
+    const auto prepare = ReflectShader(utils.Get(), shader, D3D_SHADER_REQUIRES_WAVE_OPS);
+    const auto prepareWithHistograms = ReflectShader(utils.Get(), withHistograms, D3D_SHADER_REQUIRES_WAVE_OPS);
+    CHECK(prepare.cInterlockedInstructions == 1u);
+    CHECK(prepare.cBarrierInstructions == 0u);
+    CHECK(prepareWithHistograms.cBarrierInstructions == 2u);
+    CHECK(prepareWithHistograms.cInterlockedInstructions == prepare.cInterlockedInstructions + 3u);
+  };
+  checkPrepare(embedded::kCSPrepare, embedded::kCSPrepareWithHistograms);
+  checkPrepare(embedded::kCSPrepareRaster, embedded::kCSPrepareRasterWithHistograms);
   const auto sortMeta = ReflectShader(utils.Get(), embedded::kCSBuildSortMeta);
   const auto reset = ReflectShader(utils.Get(), embedded::kCSReset);
   const auto resetWithHistograms = ReflectShader(utils.Get(), embedded::kCSResetWithHistograms);
-  CHECK(prepare.cInterlockedInstructions == 1u);
   CHECK(sortMeta.cInterlockedInstructions == 0u);
-  CHECK(prepare.cBarrierInstructions == 0u);
-  CHECK(prepareWithHistograms.cBarrierInstructions == 2u);
-  CHECK(prepareWithHistograms.cInterlockedInstructions == prepare.cInterlockedInstructions + 3u);
   CHECK(reset.cTextureStoreInstructions < resetWithHistograms.cTextureStoreInstructions);
 }
 
@@ -147,8 +156,35 @@ TEST_CASE("Prepare and raster shaders share projection constants and packed scen
 
   checkProjection(embedded::kCSPrepare, 1u);
   checkProjection(embedded::kCSPrepareWithHistograms, 1u);
+  checkProjection(embedded::kCSPrepareRaster, 1u);
+  checkProjection(embedded::kCSPrepareRasterWithHistograms, 1u);
   checkProjection(embedded::kVSMainBeauty, 2u);
   checkProjection(embedded::kVSMainDepth, 2u);
+}
+
+TEST_CASE("Projected vertex shaders read the sorted scene indices and the records written by prepare") {
+  ComPtr<IDxcUtils> utils;
+  REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()))));
+  auto checkRecord = [&](std::span<const unsigned char> shader, bool prepare) {
+    const auto reflection = CreateReflection(utils.Get(), shader);
+    D3D12_SHADER_INPUT_BIND_DESC binding{};
+    const char* name = prepare ? "gOutRasterGaussians" : "gRasterGaussians";
+    REQUIRE(SUCCEEDED(reflection->GetResourceBindingDescByName(name, &binding)));
+    CHECK(binding.Type == (prepare ? D3D_SIT_UAV_RWSTRUCTURED : D3D_SIT_STRUCTURED));
+    CHECK(binding.BindPoint == (prepare ? 3u : 4u));
+    CHECK(binding.NumSamples == renderer_internal::kRasterGaussianStride);
+    if (!prepare) {
+      REQUIRE(SUCCEEDED(reflection->GetResourceBindingDescByName("gSortedSceneIndices", &binding)));
+      CHECK(binding.BindPoint == 1u);
+      CHECK(FAILED(reflection->GetResourceBindingDescByName("gSceneGaussians", &binding)));
+      CHECK(FAILED(reflection->GetResourceBindingDescByName("gChunkPrep", &binding)));
+      CHECK(FAILED(reflection->GetResourceBindingDescByName("gSceneIndexToChunk", &binding)));
+    }
+  };
+  checkRecord(embedded::kCSPrepareRaster, true);
+  checkRecord(embedded::kCSPrepareRasterWithHistograms, true);
+  checkRecord(embedded::kVSProjectedBeauty, false);
+  checkRecord(embedded::kVSProjectedDepth, false);
 }
 
 }  // namespace directxsplat

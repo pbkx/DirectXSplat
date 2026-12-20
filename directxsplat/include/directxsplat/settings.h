@@ -116,6 +116,7 @@ struct FrameStats {
   float cpuMs = 0.0f;
   HistogramData splatAlpha{};
   HistogramData projectionActiveThreads{};
+  uint64_t projectionBufferBytes = 0;
 };
 
 struct RenderInput {

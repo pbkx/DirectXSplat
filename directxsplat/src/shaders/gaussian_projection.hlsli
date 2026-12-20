@@ -85,27 +85,18 @@ uint LoadGaussianWord(uint index, uint wordIndex) {
   return gSceneGaussians.Load(GaussianBaseByteOffset(index) + wordIndex * 4u);
 }
 
-uint LoadGaussianByteAt(uint index, uint byteOffset) {
-  const uint absolute = GaussianBaseByteOffset(index) + byteOffset;
-  const uint word = gSceneGaussians.Load(absolute & ~3u);
-  return (word >> ((absolute & 3u) * 8u)) & 0xFFu;
-}
-
-uint LoadGaussianU16At(uint index, uint byteOffset) {
-  const uint absolute = GaussianBaseByteOffset(index) + byteOffset;
-  const uint word = gSceneGaussians.Load(absolute & ~3u);
-  return (word >> ((absolute & 2u) * 8u)) & 0xFFFFu;
-}
-
-float LoadPackedAttribute(uint index, uint byteOffset, uint format, bool shCoefficient) {
+float LoadPackedAttribute(uint base, uint byteOffset, uint format, bool shCoefficient) {
+  // Both attribute arrays start on a word boundary.
+  const uint word = gSceneGaussians.Load(base + (byteOffset & ~3u));
+  const uint bits = word >> ((byteOffset & 3u) * 8u);
   if (format == kFormatFloat32) {
-    return asfloat(gSceneGaussians.Load(GaussianBaseByteOffset(index) + byteOffset));
+    return asfloat(bits);
   }
   if (format == kFormatUint8) {
-    const float u = (float)LoadGaussianByteAt(index, byteOffset) * (1.0f / 255.0f);
+    const float u = (float)(bits & 0xFFu) * (1.0f / 255.0f);
     return shCoefficient ? ((u * 2.0f - 1.0f) * kPackedShUint8Range) : u;
   }
-  return DecodeHalf(LoadGaussianU16At(index, byteOffset));
+  return DecodeHalf(bits);
 }
 
 uint AttributeBytes(uint format) {
@@ -119,12 +110,13 @@ uint AttributeBytes(uint format) {
 }
 
 float4 DecodeSceneGaussianRgba(uint index) {
+  const uint base = GaussianBaseByteOffset(index) + gRgbaOffset;
   const uint elementBytes = AttributeBytes(gRgbaFormat);
   return float4(
-      LoadPackedAttribute(index, gRgbaOffset + 0u * elementBytes, gRgbaFormat, true),
-      LoadPackedAttribute(index, gRgbaOffset + 1u * elementBytes, gRgbaFormat, true),
-      LoadPackedAttribute(index, gRgbaOffset + 2u * elementBytes, gRgbaFormat, true),
-      LoadPackedAttribute(index, gRgbaOffset + 3u * elementBytes, gRgbaFormat, false));
+      LoadPackedAttribute(base, 0u, gRgbaFormat, true),
+      LoadPackedAttribute(base, elementBytes, gRgbaFormat, true),
+      LoadPackedAttribute(base, 2u * elementBytes, gRgbaFormat, true),
+      LoadPackedAttribute(base, 3u * elementBytes, gRgbaFormat, false));
 }
 
 void DecodeSceneGaussianBase(uint index,
@@ -148,11 +140,12 @@ void DecodeSceneGaussianBase(uint index,
                               DecodeSnorm16(word5), DecodeSnorm16(word5 >> 16u)));
 }
 
-void DecodeSceneGaussianShRest(uint index, out float sh[45]) {
-  const uint elementBytes = AttributeBytes(gShFormat);
+void DecodeSceneGaussianShRest(uint index, uint format, out float sh[45]) {
+  const uint base = GaussianBaseByteOffset(index) + gShOffset;
+  const uint elementBytes = AttributeBytes(format);
   [unroll]
   for (uint i = 0u; i < 45u; ++i) {
-    sh[i] = LoadPackedAttribute(index, gShOffset + i * elementBytes, gShFormat, true);
+    sh[i] = LoadPackedAttribute(base, i * elementBytes, format, true);
   }
 }
 
@@ -234,7 +227,6 @@ struct ProjectedGaussian {
   float4 clipPos;
   float2 axisU;
   float2 axisV;
-  float2 centerPixel;
   float alphaCutPower;
   float3 conic;
   float3 position;
@@ -331,7 +323,7 @@ bool ProjectGaussian(uint sceneIndex, SetParamsGpu sp, out ProjectedGaussian out
     return false;
   }
 
-  // Prepare only uses these two fields. DXC drops the unused raster outputs.
+  // Prepare without raster output only uses depth and opacity.
   outG.viewDepth = viewDepth;
   outG.opacity = opacity;
 
@@ -351,11 +343,99 @@ bool ProjectGaussian(uint sceneIndex, SetParamsGpu sp, out ProjectedGaussian out
   outG.clipPos = clip;
   outG.axisU = float2(u.x * axisPixels.x * gNdcX, -u.y * axisPixels.x * gNdcY);
   outG.axisV = float2(v.x * axisPixels.y * gNdcX, -v.y * axisPixels.y * gNdcY);
-  outG.centerPixel = float2((ndc3.x + 1.0) / gNdcX, (1.0 - ndc3.y) / gNdcY);
   outG.alphaCutPower = alphaCutPower;
   outG.conic = conic;
   outG.position = position;
   outG.dcColor = 0.5f + 0.28209479177387814f * rgba.rgb;
   outG.viewDistance = length(posView4.xyz / max(abs(posView4.w), 1e-6f));
   return true;
+}
+
+uint ShCoefficientCount(uint degree) {
+  if (degree == 0u) {
+    return 1u;
+  }
+  if (degree == 1u) {
+    return 4u;
+  }
+  if (degree == 2u) {
+    return 9u;
+  }
+  return 16u;
+}
+
+float3 EvalSh(float3 baseColor, float sh[45], float3 dir, uint degree) {
+  float x = dir.x;
+  float y = dir.y;
+  float z = dir.z;
+
+  float b[16];
+  b[0] = 0.28209479177387814;
+  b[1] = -0.4886025119029199 * y;
+  b[2] = 0.4886025119029199 * z;
+  b[3] = -0.4886025119029199 * x;
+  b[4] = 1.0925484305920792 * x * y;
+  b[5] = -1.0925484305920792 * y * z;
+  b[6] = 0.31539156525252005 * (3.0 * z * z - 1.0);
+  b[7] = -1.0925484305920792 * x * z;
+  b[8] = 0.5462742152960396 * (x * x - y * y);
+  b[9] = -0.5900435899266435 * y * (3.0 * x * x - y * y);
+  b[10] = 2.890611442640554 * x * y * z;
+  b[11] = -0.4570457994644658 * y * (5.0 * z * z - 1.0);
+  b[12] = 0.3731763325901154 * z * (5.0 * z * z - 3.0);
+  b[13] = -0.4570457994644658 * x * (5.0 * z * z - 1.0);
+  b[14] = 1.445305721320277 * z * (x * x - y * y);
+  b[15] = -0.5900435899266435 * x * (x * x - 3.0 * y * y);
+
+  float3 c = baseColor;
+  const uint coeffCount = ShCoefficientCount(degree);
+  [unroll]
+  for (uint i = 1u; i < 16u; ++i) {
+    if (i >= coeffCount) {
+      break;
+    }
+    const uint ci = i - 1u;
+    c.x += sh[ci] * b[i];
+    c.y += sh[15u + ci] * b[i];
+    c.z += sh[30u + ci] * b[i];
+  }
+  return c;
+}
+
+float3 EvaluateGaussianColor(uint sceneIndex, ProjectedGaussian g) {
+  if (gShadingDegree == 0u) {
+    return saturate(g.dcColor);
+  }
+
+  float sh[45];
+  // A constant format lets DXC combine coefficients that share a word.
+  if (gShFormat == kFormatFloat32) {
+    DecodeSceneGaussianShRest(sceneIndex, kFormatFloat32, sh);
+  } else if (gShFormat == kFormatUint8) {
+    DecodeSceneGaussianShRest(sceneIndex, kFormatUint8, sh);
+  } else {
+    DecodeSceneGaussianShRest(sceneIndex, kFormatFloat16, sh);
+  }
+  float3 viewDelta = g.position - gCameraPos;
+  float len2 = dot(viewDelta, viewDelta);
+  float3 viewDir = len2 > 1e-10 ? normalize(viewDelta) : float3(0, 0, 1);
+  return saturate(EvalSh(g.dcColor, sh, viewDir, gShadingDegree));
+}
+
+struct RasterGaussian {
+  float4 clipPos;
+  float4 axes;
+  float4 colorOpacity;
+  float4 conicCutoff;
+};
+
+RasterGaussian MakeRasterGaussian(uint sceneIndex, ProjectedGaussian g) {
+  RasterGaussian raster;
+  raster.clipPos = g.clipPos;
+  raster.axes = float4(g.axisU, g.axisV);
+  // The depth display uses view distance instead of color.
+  const float3 color = gRenderType == 2u ? g.viewDistance.xxx : EvaluateGaussianColor(sceneIndex, g);
+  raster.colorOpacity = float4(color, g.opacity);
+  raster.conicCutoff = float4(g.conic, g.alphaCutPower);
+  return raster;
 }

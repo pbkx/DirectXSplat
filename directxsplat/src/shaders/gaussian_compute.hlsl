@@ -4,6 +4,7 @@ StructuredBuffer<ChunkPrepGpu> gChunkPrep : register(t1);
 RWStructuredBuffer<uint> gOutSortKeys : register(u0);
 RWStructuredBuffer<uint> gOutSortValues : register(u1);
 RWByteAddressBuffer gVisibleCounter : register(u2);
+RWStructuredBuffer<RasterGaussian> gOutRasterGaussians : register(u3);
 
 static const uint kSplatAlphaHistogramBins = 50u;
 static const uint kSplatAlphaHistogramOffset = 8u;
@@ -21,10 +22,10 @@ uint EncodeDepthKey(float depth) {
   return ~sortableAscending;
 }
 
-void WriteSortPair(bool active, uint idx, float viewDepth, uint capacity) {
+bool WriteSortPair(bool active, uint idx, float viewDepth, uint capacity) {
   const uint count = WaveActiveCountBits(active);
   if (count == 0u) {
-    return;
+    return false;
   }
 
   // Count all visible lanes, even when the reservation crosses capacity.
@@ -35,14 +36,15 @@ void WriteSortPair(bool active, uint idx, float viewDepth, uint capacity) {
   }
   const uint pairIndex = WaveReadLaneFirst(base) + offset;
   if (!active || pairIndex >= capacity) {
-    return;
+    return false;
   }
 
   gOutSortKeys[pairIndex] = EncodeDepthKey(viewDepth);
   gOutSortValues[pairIndex] = idx;
+  return true;
 }
 
-void Prepare(uint3 groupId, uint3 groupThreadId, bool collectHistograms) {
+void Prepare(uint3 groupId, uint3 groupThreadId, bool collectHistograms, bool writeProjection) {
   if (collectHistograms) {
     if (groupThreadId.x < kProjectionSubgroupCount) {
       gPrepareSubgroupActiveThreads[groupThreadId.x] = 0u;
@@ -84,17 +86,30 @@ void Prepare(uint3 groupId, uint3 groupThreadId, bool collectHistograms) {
     }
   }
 
-  WriteSortPair(active, idx, projection.viewDepth, gPairCapacity);
+  const bool emitted = WriteSortPair(active, idx, projection.viewDepth, gPairCapacity);
+  if (writeProjection && emitted) {
+    gOutRasterGaussians[idx] = MakeRasterGaussian(idx, projection);
+  }
 }
 
 [numthreads(256, 1, 1)]
 void CSPrepare(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
-  Prepare(groupId, groupThreadId, false);
+  Prepare(groupId, groupThreadId, false, false);
 }
 
 [numthreads(256, 1, 1)]
 void CSPrepareWithHistograms(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
-  Prepare(groupId, groupThreadId, true);
+  Prepare(groupId, groupThreadId, true, false);
+}
+
+[numthreads(256, 1, 1)]
+void CSPrepareRaster(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+  Prepare(groupId, groupThreadId, false, true);
+}
+
+[numthreads(256, 1, 1)]
+void CSPrepareRasterWithHistograms(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+  Prepare(groupId, groupThreadId, true, true);
 }
 
 struct SortMetaGpu {

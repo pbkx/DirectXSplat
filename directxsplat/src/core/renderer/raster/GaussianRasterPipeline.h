@@ -33,7 +33,7 @@ class GaussianRasterPipeline {
                     ID3D12Fence* directFence,
                     ID3D12CommandQueue* copyQueue,
                     ID3D12Fence* uploadFence,
-                    bool enableGpuTiming);
+                    const RendererConfig& config);
   Status Shutdown();
   Status ShutdownDeviceLost();
   void NotifyDeviceLost();
@@ -264,8 +264,10 @@ class GaussianRasterPipeline {
   };
 
   Status CreatePipelines();
-  Status EnsureColorRasterPso(DXGI_FORMAT colorFormat);
-  Status EnsureDepthRasterPso(DXGI_FORMAT depthFormat);
+  Status EnsureColorRasterPso(DXGI_FORMAT colorFormat, bool reuseProjection);
+  Status EnsureDepthRasterPso(DXGI_FORMAT depthFormat, bool reuseProjection);
+  uint64_t AcquireProjectionBuffer(uint32_t sceneAtlasTail);
+  void ReleaseProjectionBuffer(uint64_t submissionFenceValue);
   Status BuildChunkRuntime(uint64_t chunkId, const GaussianSet& set, VramFormatSettings format, uint32_t strideBytes, uint32_t rgbaOffset, uint32_t shOffset, uint32_t idOffset, UploadedChunkRuntime& out);
   Status AllocateAtlasRange(UploadedSceneRuntime& runtime, uint32_t count, uint32_t& outOffset);
   Status FreeAtlasRange(UploadedSceneRuntime& runtime, uint32_t offset, uint32_t count);
@@ -386,6 +388,8 @@ class GaussianRasterPipeline {
 
   Microsoft::WRL::ComPtr<ID3D12PipelineState> prepPso_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> prepWithHistogramsPso_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> prepRasterPso_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> prepRasterWithHistogramsPso_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> fillSortTailPso_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> sortMetaPso_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> buildSortDispatchArgsPso_;
@@ -401,6 +405,11 @@ class GaussianRasterPipeline {
   std::unique_ptr<directxsplat::OneSweep> oneSweep_;
 
   mutable std::recursive_mutex uploadMutex_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> projectionBuffer_;
+  uint64_t projectionBufferBudgetBytes_ = 0;
+  uint64_t projectionBufferBytes_ = 0;
+  uint64_t projectionBufferFenceValue_ = 0;
+  bool projectionBufferInUse_ = false;
   Microsoft::WRL::ComPtr<ID3D12Fence> uploadFence_;
   HANDLE uploadFenceEvent_ = nullptr;
   uint64_t uploadFenceValue_ = 0;

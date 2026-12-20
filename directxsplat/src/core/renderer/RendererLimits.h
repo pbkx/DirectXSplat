@@ -8,6 +8,7 @@ inline constexpr uint32_t kMinSortPairCapacity = 1024u;
 inline constexpr uint32_t kMaxSceneGaussians = 64u * 1024u * 1024u;
 inline constexpr uint32_t kMaxSceneChunks = 1024u * 1024u;
 inline constexpr uint32_t kMaxDispatchThreadGroupsPerDimension = 65535u;
+inline constexpr uint32_t kRasterGaussianStride = 64u;
 
 struct PrepareDispatchGrid {
   uint32_t groupsY = 0;

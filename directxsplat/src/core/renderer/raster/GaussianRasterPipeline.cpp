@@ -49,8 +49,8 @@ constexpr size_t AlignUp(size_t value, size_t alignment) {
   return (value + alignment - 1u) & ~(alignment - 1u);
 }
 
-constexpr int ColorPsoKey(DXGI_FORMAT colorFormat) {
-  return static_cast<int>(colorFormat);
+constexpr int RasterPsoKey(DXGI_FORMAT format, bool reuseProjection) {
+  return static_cast<int>((static_cast<uint32_t>(format) << 1u) | (reuseProjection ? 1u : 0u));
 }
 
 enum TimestampQueryIndex : uint32_t {
@@ -226,7 +226,7 @@ Status GaussianRasterPipeline::Initialize(ID3D12Device* device,
                                             ID3D12Fence* directFence,
                                             ID3D12CommandQueue* externalCopyQueue,
                                             ID3D12Fence* externalUploadFence,
-                                            bool enableGpuTiming) try {
+                                            const RendererConfig& config) try {
   if (device == nullptr || queue == nullptr || directFence == nullptr) {
     return Status::Error("invalid D3D12 device/queue");
   }
@@ -252,7 +252,8 @@ Status GaussianRasterPipeline::Initialize(ID3D12Device* device,
   directQueueFence_ = directFence;
   copyQueue_ = externalCopyQueue;
   uploadFence_ = externalUploadFence;
-  gpuTimingEnabled_ = enableGpuTiming;
+  gpuTimingEnabled_ = config.enableGpuTiming;
+  projectionBufferBudgetBytes_ = config.projectionBufferBudgetBytes;
   deviceLost_ = false;
   uploadQueueFailed_ = false;
   uploadFenceValue_ = 0;
@@ -371,6 +372,11 @@ Status GaussianRasterPipeline::ShutdownInternal(bool deviceLostCleanup) {
   directQueueSubmittedFenceValue_ = 0;
   directQueueFence_.Reset();
   gpuTimingEnabled_ = true;
+  projectionBuffer_.Reset();
+  projectionBufferBudgetBytes_ = 0;
+  projectionBufferBytes_ = 0;
+  projectionBufferFenceValue_ = 0;
+  projectionBufferInUse_ = false;
 
   drawCommandSignature_.Reset();
   prepRootSignature_.Reset();
@@ -381,6 +387,8 @@ Status GaussianRasterPipeline::ShutdownInternal(bool deviceLostCleanup) {
   rasterRootSignature_.Reset();
   prepPso_.Reset();
   prepWithHistogramsPso_.Reset();
+  prepRasterPso_.Reset();
+  prepRasterWithHistogramsPso_.Reset();
   fillSortTailPso_.Reset();
   sortMetaPso_.Reset();
   buildSortDispatchArgsPso_.Reset();
@@ -2142,6 +2150,44 @@ Status GaussianRasterPipeline::SetChunkScalingModifier(uint64_t sceneId, uint64_
   return Status::Ok();
 }
 
+uint64_t GaussianRasterPipeline::AcquireProjectionBuffer(uint32_t sceneAtlasTail) {
+  // Sorted values are atlas indices. A removed chunk can leave a hole before the last splat.
+  const uint64_t bytes = static_cast<uint64_t>(sceneAtlasTail) * renderer_internal::kRasterGaussianStride;
+  const uint64_t alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  const uint64_t requiredBytes = (bytes + alignment - 1u) & ~(alignment - 1u);
+  if (requiredBytes == 0 || requiredBytes > projectionBufferBudgetBytes_ ||
+      requiredBytes > std::numeric_limits<size_t>::max()) {
+    return 0;
+  }
+
+  std::lock_guard<std::recursive_mutex> uploadLock(uploadMutex_);
+  if (projectionBufferInUse_) {
+    return 0;
+  }
+  if (requiredBytes > projectionBufferBytes_) {
+    // The direct queue orders reuse. Resizing must wait for the last recorded use to finish.
+    if (projectionBufferFenceValue_ > directQueueCompletedFenceValue_) {
+      return 0;
+    }
+    projectionBuffer_.Reset();
+    projectionBufferBytes_ = 0;
+    Status s = CreateDefaultBuffer(static_cast<size_t>(requiredBytes), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, projectionBuffer_);
+    if (!s.ok) {
+      return 0;
+    }
+    projectionBufferBytes_ = requiredBytes;
+  }
+  projectionBufferInUse_ = true;
+  return projectionBufferBytes_;
+}
+
+void GaussianRasterPipeline::ReleaseProjectionBuffer(uint64_t submissionFenceValue) {
+  std::lock_guard<std::recursive_mutex> uploadLock(uploadMutex_);
+  projectionBufferFenceValue_ = std::max(projectionBufferFenceValue_, submissionFenceValue);
+  projectionBufferInUse_ = false;
+}
+
 Status GaussianRasterPipeline::EnsureRenderScratchBuffers(const UploadedSceneRuntime& runtime,
                                                           uint32_t requiredPairCapacity,
                                                           RenderScratch& scratch) {
@@ -2625,9 +2671,9 @@ Status GaussianRasterPipeline::InvokeHook(const std::function<void(const RenderH
   return Status::Ok();
 }
 
-Status GaussianRasterPipeline::EnsureColorRasterPso(DXGI_FORMAT colorFormat) {
+Status GaussianRasterPipeline::EnsureColorRasterPso(DXGI_FORMAT colorFormat, bool reuseProjection) {
   std::lock_guard<std::mutex> colorLock(colorRasterMutex_);
-  const int cacheKey = ColorPsoKey(colorFormat);
+  const int cacheKey = RasterPsoKey(colorFormat, reuseProjection);
   auto existing = colorRasterPsos_.find(cacheKey);
   if (existing != colorRasterPsos_.end() && existing->second != nullptr) {
     return Status::Ok();
@@ -2652,7 +2698,7 @@ Status GaussianRasterPipeline::EnsureColorRasterPso(DXGI_FORMAT colorFormat) {
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
   desc.pRootSignature = rasterRootSignature_.Get();
-  desc.VS = ShaderBytecode(embedded::kVSMainBeauty);
+  desc.VS = reuseProjection ? ShaderBytecode(embedded::kVSProjectedBeauty) : ShaderBytecode(embedded::kVSMainBeauty);
   desc.PS = ShaderBytecode(embedded::kPSMainBeauty);
   desc.BlendState = blend;
   desc.SampleMask = UINT_MAX;
@@ -2672,9 +2718,10 @@ Status GaussianRasterPipeline::EnsureColorRasterPso(DXGI_FORMAT colorFormat) {
   return Status::Ok();
 }
 
-Status GaussianRasterPipeline::EnsureDepthRasterPso(DXGI_FORMAT depthFormat) {
+Status GaussianRasterPipeline::EnsureDepthRasterPso(DXGI_FORMAT depthFormat, bool reuseProjection) {
   std::lock_guard<std::mutex> depthLock(depthRasterMutex_);
-  auto existing = depthRasterPsos_.find(static_cast<int>(depthFormat));
+  const int cacheKey = RasterPsoKey(depthFormat, reuseProjection);
+  auto existing = depthRasterPsos_.find(cacheKey);
   if (existing != depthRasterPsos_.end() && existing->second != nullptr) {
     return Status::Ok();
   }
@@ -2692,7 +2739,7 @@ Status GaussianRasterPipeline::EnsureDepthRasterPso(DXGI_FORMAT depthFormat) {
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
   desc.pRootSignature = rasterRootSignature_.Get();
-  desc.VS = ShaderBytecode(embedded::kVSMainDepth);
+  desc.VS = reuseProjection ? ShaderBytecode(embedded::kVSProjectedDepth) : ShaderBytecode(embedded::kVSMainDepth);
   desc.PS = ShaderBytecode(embedded::kPSDepth);
   desc.SampleMask = UINT_MAX;
   desc.RasterizerState = raster;
@@ -2706,7 +2753,7 @@ Status GaussianRasterPipeline::EnsureDepthRasterPso(DXGI_FORMAT depthFormat) {
   if (FAILED(device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf())))) {
     return Status::Error("failed creating depth raster pso");
   }
-  depthRasterPsos_[static_cast<int>(depthFormat)] = std::move(pso);
+  depthRasterPsos_[cacheKey] = std::move(pso);
   return Status::Ok();
 }
 
@@ -2891,7 +2938,7 @@ Status GaussianRasterPipeline::CreatePipelines() {
 
   Status s;
   {
-    D3D12_ROOT_PARAMETER params[6]{};
+    D3D12_ROOT_PARAMETER params[7]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[0].Descriptor.ShaderRegister = 0;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -2910,6 +2957,9 @@ Status GaussianRasterPipeline::CreatePipelines() {
     params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     params[5].Descriptor.ShaderRegister = 2;
     params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[6].Descriptor.ShaderRegister = 3;
+    params[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     s = createRootSignature(params, static_cast<UINT>(std::size(params)), D3D12_ROOT_SIGNATURE_FLAG_NONE,
                             prepRootSignature_, "prep");
     if (!s.ok) return s;
@@ -2990,7 +3040,7 @@ Status GaussianRasterPipeline::CreatePipelines() {
   }
 
   {
-    D3D12_ROOT_PARAMETER params[5]{};
+    D3D12_ROOT_PARAMETER params[6]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[0].Descriptor.ShaderRegister = 0;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -3006,6 +3056,9 @@ Status GaussianRasterPipeline::CreatePipelines() {
     params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[4].Descriptor.ShaderRegister = 3;
     params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[5].Descriptor.ShaderRegister = 4;
+    params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     s = createRootSignature(params, static_cast<UINT>(std::size(params)),
                             D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
                             rasterRootSignature_, "raster");
@@ -3034,6 +3087,13 @@ Status GaussianRasterPipeline::CreatePipelines() {
   s = createComputePso(prepRootSignature_.Get(), embedded::kCSPrepareWithHistograms, prepWithHistogramsPso_,
                        "prepare with histograms");
   if (!s.ok) return s;
+  if (projectionBufferBudgetBytes_ > 0) {
+    s = createComputePso(prepRootSignature_.Get(), embedded::kCSPrepareRaster, prepRasterPso_, "prepare raster");
+    if (!s.ok) return s;
+    s = createComputePso(prepRootSignature_.Get(), embedded::kCSPrepareRasterWithHistograms, prepRasterWithHistogramsPso_,
+                         "prepare raster with histograms");
+    if (!s.ok) return s;
+  }
   s = createComputePso(fillSortTailRootSignature_.Get(), embedded::kCSFillSortTail, fillSortTailPso_, "fill sort tail");
   if (!s.ok) return s;
   s = createComputePso(sortMetaRootSignature_.Get(), embedded::kCSBuildSortMeta, sortMetaPso_, "sort meta");
@@ -3049,7 +3109,7 @@ Status GaussianRasterPipeline::CreatePipelines() {
   s = createComputePso(finalizeRootSignature_.Get(), embedded::kCSFinalizeDrawArgs, finalizePso_, "finalize");
   if (!s.ok) return s;
 
-  s = EnsureColorRasterPso(DXGI_FORMAT_R8G8B8A8_UNORM);
+  s = EnsureColorRasterPso(DXGI_FORMAT_R8G8B8A8_UNORM, projectionBufferBudgetBytes_ > 0);
   if (!s.ok) return s;
 
   {
@@ -3159,6 +3219,14 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   refreshFrameResources();
   const bool writeDepth =
       input.settings.outputDepth && target.depthTarget != nullptr && target.depthDsv.ptr != 0 && target.depthFormat != DXGI_FORMAT_UNKNOWN;
+  const RenderType renderType = SanitizeRenderType(input.settings.renderType);
+  const ShadingDegree shadingDegree =
+      renderType == RenderType::Color ? SanitizeShadingDegree(input.settings.shadingDegree) : ShadingDegree::Dc;
+  // Without higher-order SH, writing and reading the record costs more than projecting again.
+  stats.projectionBufferBytes = runtime.sceneGaussianCount > 0 && shadingDegree != ShadingDegree::Dc
+                                    ? AcquireProjectionBuffer(runtime.sceneAtlasTail)
+                                    : 0;
+  const bool reuseProjection = stats.projectionBufferBytes != 0;
 
   auto invokeStage = [&](const std::function<void(const RenderHookContext&)>& hook, RenderHookStage stage) {
     return InvokeHook(hook, stage, commandList, publicSceneHandle, input, target, frameResources, stats);
@@ -3202,18 +3270,21 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
     if (trackSubmission) {
       RecordDirectQueueSubmission(frameContext);
     }
+    if (reuseProjection) {
+      ReleaseProjectionBuffer(trackSubmission ? frameContext->submissionFenceValue : 0);
+    }
     ReleaseRenderScratch(runtime, std::move(scratch), frameContext, trackSubmission);
     return status;
   };
 
   if (runtime.sceneGaussianCount > 0) {
     try {
-      Status colorStatus = EnsureColorRasterPso(target.colorFormat);
+      Status colorStatus = EnsureColorRasterPso(target.colorFormat, reuseProjection);
       if (!colorStatus.ok) {
         return finish(colorStatus);
       }
       if (writeDepth) {
-        Status depthStatus = EnsureDepthRasterPso(target.depthFormat);
+        Status depthStatus = EnsureDepthRasterPso(target.depthFormat, reuseProjection);
         if (!depthStatus.ok) {
           return finish(depthStatus);
         }
@@ -3483,11 +3554,8 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   prepBase.maxAxisPixels = std::max(1.0f, input.settings.maxAxisPixels);
   prepBase.nearPlane = std::max(0.0001f, input.nearPlane);
   prepBase.fastCulling = input.settings.fastCulling ? 1u : 0u;
-  const RenderType renderType = SanitizeRenderType(input.settings.renderType);
   prepBase.renderType = static_cast<uint32_t>(renderType);
   prepBase.antialiasingMode = input.settings.antialiasing ? 1u : 0u;
-  const ShadingDegree shadingDegree =
-      renderType == RenderType::Color ? SanitizeShadingDegree(input.settings.shadingDegree) : ShadingDegree::Dc;
   prepBase.shadingDegree = static_cast<uint32_t>(shadingDegree);
   prepBase.positiveViewSpaceZ = input.settings.positiveViewSpaceZ ? 1u : 0u;
   prepBase.antialiasingStrength = std::max(0.0f, input.settings.antialiasingStrength);
@@ -3536,7 +3604,14 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
 
   resetCounters();
   commandList->SetComputeRootSignature(prepRootSignature_.Get());
-  commandList->SetPipelineState(collectHistograms ? prepWithHistogramsPso_.Get() : prepPso_.Get());
+  if (reuseProjection) {
+    Transition(commandList, projectionBuffer_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    commandList->SetPipelineState(collectHistograms ? prepRasterWithHistogramsPso_.Get() : prepRasterPso_.Get());
+    commandList->SetComputeRootUnorderedAccessView(6, projectionBuffer_->GetGPUVirtualAddress());
+  } else {
+    commandList->SetPipelineState(collectHistograms ? prepWithHistogramsPso_.Get() : prepPso_.Get());
+  }
   commandList->SetComputeRootUnorderedAccessView(3, scratch->sortKeysBuffer->GetGPUVirtualAddress());
   commandList->SetComputeRootUnorderedAccessView(4, scratch->sortValuesBuffer->GetGPUVirtualAddress());
   commandList->SetComputeRootUnorderedAccessView(5, scratch->visibleCounterBuffer->GetGPUVirtualAddress());
@@ -3546,6 +3621,11 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   commandList->SetComputeRootShaderResourceView(2, runtime.batchedChunkParamsUpload->GetGPUVirtualAddress());
   if (prepareDispatch.groupsY > 0 && prepareDispatch.groupsZ > 0 && runtime.maxPrepareGroups > 0) {
     commandList->Dispatch(runtime.maxPrepareGroups, prepareDispatch.groupsY, prepareDispatch.groupsZ);
+  }
+  if (reuseProjection) {
+    // Leave the buffer readable even if a hook or custom sort fails before the draw.
+    Transition(commandList, projectionBuffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   }
 
   commandList->ResourceBarrier(1, &counterBarrier);
@@ -3727,7 +3807,7 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   Microsoft::WRL::ComPtr<ID3D12PipelineState> colorRasterPso;
   {
     std::lock_guard<std::mutex> colorLock(colorRasterMutex_);
-    auto colorIt = colorRasterPsos_.find(ColorPsoKey(target.colorFormat));
+    auto colorIt = colorRasterPsos_.find(RasterPsoKey(target.colorFormat, reuseProjection));
     if (colorIt == colorRasterPsos_.end() || colorIt->second == nullptr) {
       return finish(Status::Error("failed creating color raster pso"));
     }
@@ -3736,7 +3816,7 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   Microsoft::WRL::ComPtr<ID3D12PipelineState> depthRasterPso;
   if (writeDepth) {
     std::lock_guard<std::mutex> depthLock(depthRasterMutex_);
-    auto depthIt = depthRasterPsos_.find(static_cast<int>(target.depthFormat));
+    auto depthIt = depthRasterPsos_.find(RasterPsoKey(target.depthFormat, reuseProjection));
     if (depthIt == depthRasterPsos_.end() || depthIt->second == nullptr) {
       return finish(Status::Error("failed creating depth raster pso"));
     }
@@ -3809,15 +3889,22 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
 
   std::memcpy(scratch->rasterConstantsMapped, &prepBase, sizeof(prepBase));
 
-  commandList->SetPipelineState(colorRasterPso.Get());
-  commandList->SetGraphicsRootSignature(rasterRootSignature_.Get());
-  commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-  commandList->SetGraphicsRootConstantBufferView(0, scratch->rasterConstantsUpload->GetGPUVirtualAddress());
-  commandList->SetGraphicsRootShaderResourceView(1, runtime.sceneAtlasBuffer->GetGPUVirtualAddress());
-  commandList->SetGraphicsRootShaderResourceView(2, sortedValuesAddress);
-  commandList->SetGraphicsRootShaderResourceView(3, runtime.batchedChunkParamsUpload->GetGPUVirtualAddress());
-  commandList->SetGraphicsRootShaderResourceView(4, runtime.sceneIndexToChunkBuffer->GetGPUVirtualAddress());
-  commandList->ExecuteIndirect(drawCommandSignature_.Get(), 1, scratch->drawArgsBuffer.Get(), 0, nullptr, 0);
+  auto draw = [&](ID3D12PipelineState* pso) {
+    commandList->SetPipelineState(pso);
+    commandList->SetGraphicsRootSignature(rasterRootSignature_.Get());
+    commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    commandList->SetGraphicsRootConstantBufferView(0, scratch->rasterConstantsUpload->GetGPUVirtualAddress());
+    commandList->SetGraphicsRootShaderResourceView(2, sortedValuesAddress);
+    if (reuseProjection) {
+      commandList->SetGraphicsRootShaderResourceView(5, projectionBuffer_->GetGPUVirtualAddress());
+    } else {
+      commandList->SetGraphicsRootShaderResourceView(1, runtime.sceneAtlasBuffer->GetGPUVirtualAddress());
+      commandList->SetGraphicsRootShaderResourceView(3, runtime.batchedChunkParamsUpload->GetGPUVirtualAddress());
+      commandList->SetGraphicsRootShaderResourceView(4, runtime.sceneIndexToChunkBuffer->GetGPUVirtualAddress());
+    }
+    commandList->ExecuteIndirect(drawCommandSignature_.Get(), 1, scratch->drawArgsBuffer.Get(), 0, nullptr, 0);
+  };
+  draw(colorRasterPso.Get());
   writeTimestamp(kTimestampRasterEnd);
 
   if (writeDepth) {
@@ -3828,15 +3915,7 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
     }
     writeTimestamp(kTimestampDepthBegin);
     commandList->OMSetRenderTargets(0, nullptr, FALSE, &target.depthDsv);
-    commandList->SetPipelineState(depthRasterPso.Get());
-    commandList->SetGraphicsRootSignature(rasterRootSignature_.Get());
-    commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-    commandList->SetGraphicsRootConstantBufferView(0, scratch->rasterConstantsUpload->GetGPUVirtualAddress());
-    commandList->SetGraphicsRootShaderResourceView(1, runtime.sceneAtlasBuffer->GetGPUVirtualAddress());
-    commandList->SetGraphicsRootShaderResourceView(2, sortedValuesAddress);
-    commandList->SetGraphicsRootShaderResourceView(3, runtime.batchedChunkParamsUpload->GetGPUVirtualAddress());
-    commandList->SetGraphicsRootShaderResourceView(4, runtime.sceneIndexToChunkBuffer->GetGPUVirtualAddress());
-    commandList->ExecuteIndirect(drawCommandSignature_.Get(), 1, scratch->drawArgsBuffer.Get(), 0, nullptr, 0);
+    draw(depthRasterPso.Get());
     writeTimestamp(kTimestampDepthEnd);
     frameResources.depthOutput = DepthOutputKind::ApproximateSplatDepth;
   } else {

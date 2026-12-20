@@ -59,6 +59,12 @@ struct OffscreenFrame {
   RenderTargetBinding binding{};
 };
 
+struct FramePixels {
+  std::vector<uint8_t> color;
+  std::vector<float> depth;
+  bool operator==(const FramePixels&) const = default;
+};
+
 class RenderHarness {
  public:
   ~RenderHarness() {
@@ -70,7 +76,7 @@ class RenderHarness {
     }
   }
 
-  Status Initialize() {
+  Status Initialize(const RendererConfig& config = {}) {
     if (ComPtr<ID3D12Debug> debug; SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())))) {
       debug->EnableDebugLayer();
     }
@@ -161,7 +167,7 @@ class RenderHarness {
     if (!status.ok) {
       return status;
     }
-    return renderer_.Initialize(context_);
+    return renderer_.Initialize(context_, config);
   }
 
   Status ResetCommandList() {
@@ -1102,7 +1108,9 @@ TEST_CASE("Renderer rejects reused in-flight submission fence values") {
 
 TEST_CASE("Renderer renders one uploaded scene across queued frames") {
   RenderHarness harness;
-  const Status init = harness.Initialize();
+  RendererConfig config{};
+  config.projectionBufferBudgetBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  const Status init = harness.Initialize(config);
   REQUIRE_MESSAGE(init.ok, init.message);
 
   UploadedSceneHandle sceneHandle{};
@@ -1112,41 +1120,213 @@ TEST_CASE("Renderer renders one uploaded scene across queued frames") {
   std::array<OffscreenFrame, kQueuedFrameCount> frames{};
   std::array<ComPtr<ID3D12CommandAllocator>, kQueuedFrameCount> allocators{};
   std::array<ComPtr<ID3D12GraphicsCommandList>, kQueuedFrameCount> commandLists{};
+  std::array<RenderSubmissionInfo, kQueuedFrameCount> submissions{};
 
+  // Record all three cameras before the direct queue can finish the first one.
   for (size_t i = 0; i < frames.size(); ++i) {
     RenderFrameContext frameContext = harness.FrameContext();
     frameContext.frameIndex = i;
+    frameContext.submissionFenceValue += i;
     RenderInput input = MakeRenderInput(64, 64);
     input.frameIndex = frameContext.frameIndex;
+    input.settings.outputDepth = true;
+    input.view.m[3] = static_cast<float>(i) - 1.0f;
 
     RenderPreparationResult preparation{};
     REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, frameContext, &preparation).ok);
     CHECK(preparation.stats.gaussiansTotal == 2u);
 
-    REQUIRE(harness.CreateOffscreenFrame(64, 64, frames[i]).ok);
+    REQUIRE(harness.CreateOffscreenFrame(64, 64, frames[i], DXGI_FORMAT_R8G8B8A8_UNORM, true).ok);
     REQUIRE(harness.CreateCommandList(allocators[i], commandLists[i]).ok);
 
     RenderResult renderResult{};
     REQUIRE(harness.renderer().Render(commandLists[i].Get(), frames[i].binding, sceneHandle, input, frameContext, renderResult).ok);
     CHECK(renderResult.submission.submissionRequired);
+    CHECK(renderResult.stats.projectionBufferBytes == config.projectionBufferBudgetBytes);
+    submissions[i] = renderResult.submission;
 
     harness.QueueColorReadback(commandLists[i].Get(), frames[i]);
-    REQUIRE(harness.ExecuteCommandList(commandLists[i].Get(),
-                                       renderResult.submission.uploadSyncPoint,
-                                       frameContext.submissionFenceValue)
-                .ok);
+    harness.QueueReadback(commandLists[i].Get(), frames[i].depth);
+  }
+  for (size_t i = 0; i < frames.size(); ++i) {
+    REQUIRE(harness.ExecuteCommandList(commandLists[i].Get(), submissions[i].uploadSyncPoint, i + 1u).ok);
   }
 
   REQUIRE(harness.WaitForSubmittedWork().ok);
   CHECK_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
 
-  for (const OffscreenFrame& frame : frames) {
-    const std::vector<uint8_t> pixels = harness.ReadbackColor(frame);
-    REQUIRE_FALSE(pixels.empty());
-    CHECK(CountNonZeroPixels(pixels) > 0u);
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const auto pixels = harness.ReadbackColor(frames[i]);
+    const auto depth = harness.ReadbackPixels<float>(frames[i].depth);
+    REQUIRE(pixels.size() == 64u * 64u * 4u);
+    REQUIRE(depth.size() == 64u * 64u);
+    for (size_t j = 0; j < frames.size(); ++j) {
+      const size_t pixel = 32u * 64u + 10u + 22u * j;
+      CHECK((depth[pixel] < 1.0f) == (i == j));
+      CHECK((pixels[pixel * 4u] > 0u) == (i == j));
+    }
   }
 
   REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
+}
+
+TEST_CASE("Raster reuses sparse scene indices through a custom sort and chunk updates") {
+  class ReversePair : public ISortBackend {
+   public:
+    Status Sort(const SortDispatchContext& context, SortDispatchResult& result) override {
+      auto* list = context.commandList;
+      D3D12_RESOURCE_BARRIER barriers[2]{};
+      barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      barriers[0].Transition.pResource = context.primaryValues.resource;
+      barriers[0].Transition.StateBefore = context.primaryValues.state;
+      barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      barriers[1].Transition.pResource = context.secondaryValues.resource;
+      barriers[1].Transition.StateBefore = context.secondaryValues.state;
+      barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+      list->ResourceBarrier(2, barriers);
+      list->CopyBufferRegion(context.secondaryValues.resource, 0, context.primaryValues.resource, 4, 4);
+      list->CopyBufferRegion(context.secondaryValues.resource, 4, context.primaryValues.resource, 0, 4);
+      for (auto& barrier : barriers) {
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+      }
+      list->ResourceBarrier(2, barriers);
+      result.backend = SortBackend::Custom;
+      result.sortedBuffer = SortBufferSelection::Secondary;
+      result.emittedSortEntryCount = 2;
+      return Status::Ok();
+    }
+  } reverse;
+
+  RenderHarness harness;
+  REQUIRE(harness.Initialize().ok);
+  SortCountProbe probe;
+  probe.Initialize(harness.device());
+  RenderHooks hooks{};
+  hooks.afterPrepare = [&](const RenderHookContext& context) { probe.Capture(context); };
+  hooks.afterSort = hooks.afterPrepare;
+  AdvancedRenderOptions options{};
+  options.sortBackend = &reverse;
+  options.hooks = &hooks;
+  RenderInput input = MakeRenderInput(65, 65);
+  input.settings.outputDepth = true;
+
+  // Leave two live splats beyond the first 64 KiB of projection storage.
+  constexpr uint64_t page = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  constexpr uint32_t offset = page / renderer_internal::kRasterGaussianStride;
+  Scene scene{};
+  scene.splatSets.resize(2);
+  scene.splatSets[0].gaussians.resize(offset, MakeGaussian({0, 0, 3}, 1, 1, 1));
+  scene.splatSets[1].gaussians = {MakeGaussian({0, 0, 2}, 1, 0, 0), MakeGaussian({0, 0, 3}, 0, 0, 1)};
+  auto renderPair = [&](uint64_t budget) {
+    GaussianRasterPipeline raster;
+    RendererConfig config{};
+    config.projectionBufferBudgetBytes = budget;
+    REQUIRE(raster.Initialize(harness.device(), harness.queue(), harness.fence(), nullptr, nullptr, config).ok);
+    REQUIRE(raster.CreateOrUpdateScene(1, scene, {1, 2}).ok);
+    REQUIRE(raster.RemoveChunk(1, 1).ok);
+    auto render = [&]() {
+      const auto context = harness.FrameContext();
+      OffscreenFrame frame{};
+      REQUIRE(harness.CreateOffscreenFrame(65, 65, frame, DXGI_FORMAT_R8G8B8A8_UNORM, true).ok);
+      REQUIRE(harness.ResetCommandList().ok);
+      RenderResult result{};
+      FrameStats stats{};
+      uint64_t cutoff = 0;
+      REQUIRE(raster.Render(harness.commandList(), frame.binding, 1, {}, input, stats, &options, &result, &context, cutoff).ok);
+      harness.QueueColorReadback(frame);
+      harness.QueueReadback(harness.commandList(), frame.depth);
+      REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+      REQUIRE_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
+      CHECK(stats.projectionBufferBytes == (budget >= 2 * page ? 2 * page : 0u));
+      CHECK(result.resources.sortBackend == SortBackend::Custom);
+      const auto samples = probe.Readback();
+      REQUIRE(samples.afterPrepare.committed == 2u);
+      CHECK(samples.afterPrepare.indices[0] == offset);
+      CHECK(samples.afterPrepare.indices[1] == offset + 1u);
+      CHECK(samples.afterSort.indices[0] == offset + 1u);
+      CHECK(samples.afterSort.indices[1] == offset);
+      return FramePixels{harness.ReadbackColor(frame), harness.ReadbackPixels<float>(frame.depth)};
+    };
+
+    auto first = render();
+    GaussianSet updated = scene.splatSets[1];
+    updated.gaussians[0] = MakeGaussian({0, 0, 1}, 0, 1, 0);
+    REQUIRE(raster.UpdateChunk(1, 2, updated).ok);
+    auto second = render();
+    constexpr size_t center = 32u * 65u + 32u;
+    REQUIRE(first.color.size() == 65u * 65u * 4u);
+    REQUIRE(second.color.size() == first.color.size());
+    REQUIRE(first.depth.size() == 65u * 65u);
+    REQUIRE(second.depth.size() == first.depth.size());
+    CHECK(first.color[center * 4u] > first.color[center * 4u + 2u]);
+    CHECK(second.color[center * 4u + 1u] > second.color[center * 4u + 2u]);
+    CHECK(second.depth[center] < first.depth[center]);
+    REQUIRE(raster.Shutdown().ok);
+    return std::make_pair(std::move(first), std::move(second));
+  };
+
+  const auto fallback = renderPair(0);
+  CHECK(renderPair(2 * page - 1) == fallback);
+  CHECK(renderPair(2 * page) == fallback);
+}
+
+TEST_CASE("Raster defers projection buffer growth until a failed render has finished on the queue") {
+  RenderHarness harness;
+  REQUIRE(harness.Initialize().ok);
+  GaussianRasterPipeline raster;
+  RendererConfig config{};
+  config.projectionBufferBudgetBytes = 2u * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  REQUIRE(raster.Initialize(harness.device(), harness.queue(), harness.fence(), nullptr, nullptr, config).ok);
+  Scene large = MakeTinyScene();
+  large.splatSets[0].gaussians.resize(1025, MakeGaussian({0, 0, -2}, 1, 1, 1));
+  REQUIRE(raster.CreateOrUpdateScene(1, MakeTinyScene(), {1}).ok);
+  REQUIRE(raster.CreateOrUpdateScene(2, large, {1}).ok);
+
+  RenderInput input = MakeRenderInput(64, 64);
+  input.settings.outputDepth = true;
+  uint64_t cutoff = 0;
+  RenderHooks hooks{};
+  hooks.afterPrepare = [](const RenderHookContext&) { throw std::runtime_error("forced prepare hook failure"); };
+  AdvancedRenderOptions options{};
+  options.hooks = &hooks;
+  OffscreenFrame first{};
+  REQUIRE(harness.CreateOffscreenFrame(64, 64, first, DXGI_FORMAT_R8G8B8A8_UNORM, true).ok);
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  REQUIRE(harness.CreateCommandList(allocator, list).ok);
+  const auto context = harness.FrameContext();
+  RenderResult failed{};
+  FrameStats stats{};
+  REQUIRE_FALSE(raster.Render(list.Get(), first.binding, 1, {}, input, stats, &options, &failed, &context, cutoff).ok);
+  REQUIRE(failed.submission.submissionRequired);
+  REQUIRE(stats.projectionBufferBytes == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+
+  auto renderLarge = [&](bool pending) {
+    auto next = harness.FrameContext();
+    if (pending) {
+      ++next.submissionFenceValue;
+    }
+    OffscreenFrame frame{};
+    REQUIRE(harness.CreateOffscreenFrame(64, 64, frame, DXGI_FORMAT_R8G8B8A8_UNORM, true).ok);
+    REQUIRE(harness.ResetCommandList().ok);
+    FrameStats largeStats{};
+    RenderResult result{};
+    REQUIRE(raster.Render(harness.commandList(), frame.binding, 2, {}, input, largeStats, nullptr, &result, &next, cutoff).ok);
+    CHECK(largeStats.projectionBufferBytes == (pending ? 0u : config.projectionBufferBudgetBytes));
+    harness.QueueColorReadback(frame);
+    harness.QueueReadback(harness.commandList(), frame.depth);
+    if (pending) {
+      REQUIRE(harness.ExecuteCommandList(list.Get(), failed.submission.uploadSyncPoint, context.submissionFenceValue).ok);
+    }
+    REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+    REQUIRE_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
+    return FramePixels{harness.ReadbackColor(frame), harness.ReadbackPixels<float>(frame.depth)};
+  };
+  const auto fallback = renderLarge(true);
+  REQUIRE(CountNonZeroPixels(fallback.color) > 0u);
+  CHECK(renderLarge(false) == fallback);
+  REQUIRE(raster.Shutdown().ok);
 }
 
 TEST_CASE("Renderer publishes attempted and committed counts before the prepare hook and custom sort") {
@@ -1734,15 +1914,37 @@ TEST_CASE("Raster device-lost shutdown releases retained resources") {
   REQUIRE_MESSAGE(init.ok, init.message);
 
   GaussianRasterPipeline raster;
-  Status rasterInit = raster.Initialize(harness.device(), harness.queue(), harness.fence(), nullptr, nullptr, true);
+  RendererConfig config{};
+  config.projectionBufferBudgetBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  Status rasterInit = raster.Initialize(harness.device(), harness.queue(), harness.fence(), nullptr, nullptr, config);
   REQUIRE_MESSAGE(rasterInit.ok, rasterInit.message);
 
   Scene scene = MakeTinyScene();
   std::vector<uint64_t> chunkIds{1u};
   REQUIRE(raster.CreateOrUpdateScene(1u, scene, chunkIds).ok);
+  auto render = [&]() {
+    const auto context = harness.FrameContext();
+    OffscreenFrame frame{};
+    REQUIRE(harness.CreateOffscreenFrame(64, 64, frame).ok);
+    REQUIRE(harness.ResetCommandList().ok);
+    RenderResult result{};
+    FrameStats stats{};
+    uint64_t cutoff = 0;
+    REQUIRE(raster.Render(harness.commandList(), frame.binding, 1, {}, MakeRenderInput(64, 64), stats, nullptr, &result,
+                          &context, cutoff).ok);
+    CHECK(stats.projectionBufferBytes == config.projectionBufferBudgetBytes);
+    harness.QueueColorReadback(frame);
+    REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+    return harness.ReadbackColor(frame);
+  };
+  const auto before = render();
+  REQUIRE(CountNonZeroPixels(before) > 0u);
   raster.NotifyDeviceLost();
   CHECK_FALSE(raster.ShutdownDeviceLost().ok);
-  CHECK(raster.Initialize(harness.device(), harness.queue(), harness.fence(), nullptr, nullptr, true).ok);
+  config.projectionBufferBudgetBytes = 0;
+  REQUIRE(raster.Initialize(harness.device(), harness.queue(), harness.fence(), nullptr, nullptr, config).ok);
+  REQUIRE(raster.CreateOrUpdateScene(1u, scene, chunkIds).ok);
+  CHECK(render() == before);
   CHECK(raster.Shutdown().ok);
 }
 
@@ -1817,6 +2019,71 @@ TEST_CASE("Renderer renders every VRAM format combination") {
       CHECK(peakColor < 155u);
       REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
     }
+  }
+}
+
+TEST_CASE("Projection reuse preserves color and depth across packed formats and shading degrees") {
+  auto capture = [](uint64_t budget) {
+    RenderHarness harness;
+    RendererConfig config{};
+    config.projectionBufferBudgetBytes = budget;
+    REQUIRE(harness.Initialize(config).ok);
+
+    std::vector<FramePixels> frames;
+    const std::array formats{VramAttributeFormat::Float32, VramAttributeFormat::Float16, VramAttributeFormat::Uint8};
+    for (auto rgba : formats) {
+      for (auto sh : formats) {
+        Scene scene = MakeAnisotropicScene();
+        scene.vramFormat = {rgba, sh};
+        for (auto& gaussian : scene.splatSets[0].gaussians) {
+          for (size_t i = 0; i < 48; ++i) {
+            if (i % 16 != 0) {
+              gaussian.sh[i] = 0.01f * static_cast<float>(static_cast<int>(i % 13) - 6);
+            }
+          }
+        }
+        UploadedSceneHandle handle{};
+        REQUIRE(harness.renderer().CreateUploadedScene(scene, handle).ok);
+        for (auto degree : {ShadingDegree::Dc, ShadingDegree::Degree1, ShadingDegree::Degree2, ShadingDegree::Degree3}) {
+          const auto context = harness.FrameContext();
+          RenderInput input = MakeRenderInput(64, 64);
+          input.frameIndex = context.frameIndex;
+          input.settings.outputDepth = true;
+          input.settings.shadingDegree = degree;
+          input.settings.collectProjectionHistograms = degree == ShadingDegree::Degree2;
+          REQUIRE(harness.renderer().PrepareSceneForRender(handle, input, context).ok);
+          OffscreenFrame frame{};
+          REQUIRE(harness.CreateOffscreenFrame(64, 64, frame, DXGI_FORMAT_R8G8B8A8_UNORM, true).ok);
+          REQUIRE(harness.ResetCommandList().ok);
+          RenderResult result{};
+          REQUIRE(harness.renderer().Render(harness.commandList(), frame.binding, handle, input, context, result).ok);
+          CHECK(result.stats.projectionBufferBytes == (degree == ShadingDegree::Dc ? 0u : budget));
+          harness.QueueColorReadback(frame);
+          harness.QueueReadback(harness.commandList(), frame.depth);
+          REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+          frames.push_back({harness.ReadbackColor(frame), harness.ReadbackPixels<float>(frame.depth)});
+        }
+        REQUIRE(harness.renderer().DestroyUploadedScene(handle).ok);
+      }
+    }
+    REQUIRE_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
+    return frames;
+  };
+
+  const auto fallback = capture(0);
+  const auto projected = capture(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+  REQUIRE(projected.size() == fallback.size());
+  for (size_t i = 0; i < projected.size(); ++i) {
+    CAPTURE(i);
+    const auto& a = fallback[i];
+    const auto& b = projected[i];
+    REQUIRE(CountNonZeroPixels(a.color) > 0u);
+    REQUIRE(a.depth.size() == 64u * 64u);
+    // Compute and vertex shaders can round the same expression differently.
+    CHECK(std::equal(a.color.begin(), a.color.end(), b.color.begin(), b.color.end(),
+                     [](uint8_t x, uint8_t y) { return std::abs(x - y) <= 1; }));
+    CHECK(std::equal(a.depth.begin(), a.depth.end(), b.depth.begin(), b.depth.end(),
+                     [](float x, float y) { return (x == 1.0f) == (y == 1.0f) && std::abs(x - y) <= 2e-7f; }));
   }
 }
 

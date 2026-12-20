@@ -1351,7 +1351,8 @@ class Renderer::Impl {
     config = SanitizeRendererConfig(rendererConfig);
     device = context.Device();
     submissionFence = context.SubmissionFence();
-    Status status = raster.Initialize(context.Device(), context.CommandQueue(), context.SubmissionFence(), context.CopyQueue(), context.UploadFence(), config.enableGpuTiming);
+    Status status = raster.Initialize(context.Device(), context.CommandQueue(), context.SubmissionFence(),
+                                      context.CopyQueue(), context.UploadFence(), config);
     if (!status.ok) {
       device.Reset();
       submissionFence.Reset();

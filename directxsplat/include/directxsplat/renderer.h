@@ -27,6 +27,7 @@ struct RendererConfig {
   float cullScreenRadius = 0.35f;
   uint64_t residencyCacheFrames = 120;
   bool enableGpuTiming = true;
+  uint64_t projectionBufferBudgetBytes = 0;
 };
 
 class Renderer {

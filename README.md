@@ -309,11 +309,16 @@ config.lod1ScreenRadius = 24.0f;
 config.cullScreenRadius = 0.35f;
 config.residencyCacheFrames = 120;
 config.enableGpuTiming = true;
+config.projectionBufferBudgetBytes = 0;
 
 renderer.Initialize(context, config);
 ```
 
 Most apps can start with defaults.
+
+To reuse projected splats in the color and depth passes, set `config.projectionBufferBudgetBytes` before calling `Initialize(...)`. The default is zero. For color rendering with SH degree 1 through 3, the renderer can share one projection buffer across queued frames. The buffer uses 64 bytes per scene index, including gaps between chunks, rounded up to 64 KiB.
+
+If the buffer exceeds the budget or cannot be allocated or resized, the vertex shaders project the splats. `FrameStats::projectionBufferBytes` is zero on this path. Compare total GPU time on your target hardware before enabling reuse.
 
 Projection histograms are off by default. To collect them, set `input.settings.collectProjectionHistograms = true` before calling `Render(...)`. The viewer enables them only while the Statistics panel is open. `Draw(...)` leaves them disabled.
 
@@ -419,6 +424,8 @@ Use `GetUploadedSceneGpuResources` only for a non-leasing snapshot; use `Acquire
 Starting at `RenderHookStage::AfterPrepare`, `GpuFrameResources::visibleCounter` contains the number of attempted sort entries at byte offset 0 and the number written at byte offset 4. Both counts are `uint32_t`. Custom sort backends use the same layout in `SortDispatchContext::visibleCounter`. The pair count and visible splat count in `sortMeta` both use the number written.
 
 Each wave reserves sort entries for its visible splats. The order of entries from different waves can vary between frames, which can affect how overlapping splats at the same depth blend.
+
+Custom sort backends return the scene indices written by the prepare pass, even when the renderer reuses projected splats.
 
 When `RenderSettings::collectProjectionHistograms` is enabled, render hooks can access the histogram data starting at `RenderHookStage::AfterPrepare`. Before that stage or when collection is disabled, `GpuFrameResources::visibleCounter` exposes only the two counts and `GpuFrameResources::projectionActiveThreads` is invalid.
 
