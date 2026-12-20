@@ -36,6 +36,7 @@
 #include "renderer/RendererLimits.h"
 #include "renderer/raster/GaussianRasterPipeline.h"
 #include "renderer/raster/GaussianShaders.h"
+#include "renderer/sort/OneSweep.h"
 
 namespace directxsplat {
 namespace {
@@ -1327,6 +1328,120 @@ TEST_CASE("Raster defers projection buffer growth until a failed render has fini
   REQUIRE(CountNonZeroPixels(fallback.color) > 0u);
   CHECK(renderLarge(false) == fallback);
   REQUIRE(raster.Shutdown().ok);
+}
+
+TEST_CASE("OneSweep sorts unsigned keys and preserves equal-key payload order across partitions") {
+  RenderHarness harness;
+  const Status init = harness.Initialize();
+  REQUIRE_MESSAGE(init.ok, init.message);
+  OneSweep sort;
+  const Status status = sort.Initialize(harness.device());
+  REQUIRE_MESSAGE(status.ok, status.message);
+
+  auto buffer = [&](uint64_t bytes, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = type;
+    heap.CreationNodeMask = 1;
+    heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (type == D3D12_HEAP_TYPE_DEFAULT) {
+      desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
+    ComPtr<ID3D12Resource> resource;
+    REQUIRE(SUCCEEDED(harness.device()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                                               IID_PPV_ARGS(resource.GetAddressOf()))));
+    return resource;
+  };
+
+  const uint32_t partition = sort.PartitionSize();
+  for (const uint32_t count : {partition - 1, partition, partition + 1, 65539u}) {
+    CAPTURE(count);
+    const uint64_t bytes = count * sizeof(uint32_t);
+    const auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const auto dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    const auto source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    auto keys = buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, dest);
+    auto values = buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, dest);
+    auto keyTemp = buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, uav);
+    auto valueTemp = buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, uav);
+    const uint64_t histogramBytes = 4 * 256 * sizeof(uint32_t);
+    auto pass = buffer(histogramBytes * sort.MaxPartitionsForElementCount(count), D3D12_HEAP_TYPE_DEFAULT, uav);
+    auto global = buffer(histogramBytes, D3D12_HEAP_TYPE_DEFAULT, uav);
+    auto index = buffer(4 * sizeof(uint32_t), D3D12_HEAP_TYPE_DEFAULT, uav);
+    auto upload = buffer(2 * bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto readback = buffer(2 * bytes, D3D12_HEAP_TYPE_READBACK, dest);
+
+    // Include repeated keys across all four digits and real keys equal to the padding sentinel.
+    std::vector<std::pair<uint32_t, uint32_t>> expected(count);
+    void* mapped = nullptr;
+    REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &mapped)));
+    auto* input = static_cast<uint32_t*>(mapped);
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t key = i % 17 == 0 ? 0xffffffffu : (i % 1021u) * 0x9e3779b9u;
+      const uint32_t payload = i ^ 0xabcdef01u;
+      input[i] = key;
+      input[count + i] = payload;
+      expected[i] = {key, payload};
+    }
+    upload->Unmap(0, nullptr);
+    std::stable_sort(expected.begin(), expected.end(), [](const auto& a, const auto& b) {
+      return a.first < b.first;
+    });
+
+    REQUIRE(harness.ResetCommandList().ok);
+    auto* list = harness.commandList();
+    auto transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+      D3D12_RESOURCE_BARRIER barriers[2]{};
+      barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      barriers[0].Transition = {keys.Get(), 0, before, after};
+      barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      barriers[1].Transition = {values.Get(), 0, before, after};
+      list->ResourceBarrier(2, barriers);
+    };
+    list->CopyBufferRegion(keys.Get(), 0, upload.Get(), 0, bytes);
+    list->CopyBufferRegion(values.Get(), 0, upload.Get(), bytes, bytes);
+    transition(dest, uav);
+
+    const OneSweepDispatch dispatch{
+        list,
+        keys.Get(), keys->GetGPUVirtualAddress(),
+        keyTemp.Get(), keyTemp->GetGPUVirtualAddress(),
+        values.Get(), values->GetGPUVirtualAddress(),
+        valueTemp.Get(), valueTemp->GetGPUVirtualAddress(),
+        pass.Get(), pass->GetGPUVirtualAddress(),
+        global.Get(), global->GetGPUVirtualAddress(),
+        index.Get(), index->GetGPUVirtualAddress(),
+        count,
+    };
+    OneSweepResult result{};
+    REQUIRE(sort.Dispatch(dispatch, result).ok);
+    REQUIRE(result.passCount == 4u);
+    REQUIRE(result.sortedInPrimary);
+    transition(uav, source);
+    list->CopyBufferRegion(readback.Get(), 0, keys.Get(), 0, bytes);
+    list->CopyBufferRegion(readback.Get(), bytes, values.Get(), 0, bytes);
+    REQUIRE(harness.ExecuteAndWait().ok);
+    REQUIRE_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
+
+    REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
+    const auto* output = static_cast<const uint32_t*>(mapped);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (output[i] != expected[i].first || output[count + i] != expected[i].second) {
+        CAPTURE(i);
+        CHECK(output[i] == expected[i].first);
+        CHECK(output[count + i] == expected[i].second);
+        break;
+      }
+    }
+    readback->Unmap(0, nullptr);
+  }
 }
 
 TEST_CASE("Renderer publishes attempted and committed counts before the prepare hook and custom sort") {

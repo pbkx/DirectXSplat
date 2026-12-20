@@ -19,10 +19,6 @@ endif()
 
 directxsplat_add_test_executable(DirectXSplatRuntimeTests "runtime;convenience")
 
-if(COMMAND directxsplat_stage_dxc_runtime)
-  directxsplat_stage_dxc_runtime(DirectXSplatRuntimeTests)
-endif()
-
 add_test(
   NAME DirectXSplatInstallConsumerSmoke
   COMMAND ${CMAKE_COMMAND}

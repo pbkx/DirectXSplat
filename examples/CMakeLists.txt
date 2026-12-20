@@ -63,19 +63,3 @@ if(COMMAND directxsplat_apply_project_warnings)
     directxsplat_apply_project_warnings(${target_name})
   endforeach()
 endif()
-
-set(directxsplat_example_executables
-  DirectXSplatHostD3D12RenderExample
-  DirectXSplatOffscreenCaptureExample
-  DirectXSplatSceneUpdatesExample
-  DirectXSplatGpuResourceInteropExample
-  DirectXSplatBasicViewerExample
-  DirectXSplatCameraViewerExample
-  DirectXSplatBasicDrawExample
-)
-
-if(COMMAND directxsplat_stage_dxc_runtime)
-  foreach(target_name IN LISTS directxsplat_example_executables)
-    directxsplat_stage_dxc_runtime(${target_name})
-  endforeach()
-endif()

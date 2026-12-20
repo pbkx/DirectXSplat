@@ -9,7 +9,7 @@ add_executable(DirectXSplatCoreTests
   SortTests.cpp
 )
 
-target_link_libraries(DirectXSplatCoreTests PRIVATE DirectXSplat::DirectXSplat doctest::doctest)
+target_link_libraries(DirectXSplatCoreTests PRIVATE DirectXSplat::DirectXSplat doctest::doctest dxcompiler)
 target_include_directories(DirectXSplatCoreTests
   PRIVATE
     ${PROJECT_SOURCE_DIR}/directxsplat/src
@@ -25,9 +25,9 @@ endif()
 
 directxsplat_add_test_executable(DirectXSplatCoreTests "core")
 
-if(COMMAND directxsplat_stage_dxc_runtime)
-  directxsplat_stage_dxc_runtime(DirectXSplatCoreTests)
-endif()
+# Only the shader validation tests need DXC at runtime.
+get_filename_component(dxc_dir "${DIRECTXSPLAT_DXC_EXECUTABLE}" DIRECTORY)
+set_tests_properties(DirectXSplatCoreTests PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${dxc_dir}")
 
 if(DIRECTXSPLAT_ENABLE_GPU_TESTS)
   add_executable(DirectXSplatRendererTests
@@ -35,7 +35,7 @@ if(DIRECTXSPLAT_ENABLE_GPU_TESTS)
   )
   foreach(entry IN ITEMS CSCaptureSortCounts CSTestSortPairCapacity)
     directxsplat_compile_shader(DirectXSplatRendererTests "${CMAKE_CURRENT_SOURCE_DIR}/SortCounts.hlsl"
-      ${entry} cs_6_0
+      ${entry} cs_6_0 DEPENDS
       "${PROJECT_SOURCE_DIR}/directxsplat/src/shaders/gaussian_compute.hlsl"
       "${PROJECT_SOURCE_DIR}/directxsplat/src/shaders/gaussian_projection.hlsli")
   endforeach()
@@ -55,10 +55,6 @@ if(DIRECTXSPLAT_ENABLE_GPU_TESTS)
   endif()
 
   directxsplat_add_test_executable(DirectXSplatRendererTests "renderer;core")
-
-  if(COMMAND directxsplat_stage_dxc_runtime)
-    directxsplat_stage_dxc_runtime(DirectXSplatRendererTests)
-  endif()
 else()
   message(STATUS "D3D12/WARP renderer tests are disabled because DIRECTXSPLAT_ENABLE_GPU_TESTS=OFF")
 endif()

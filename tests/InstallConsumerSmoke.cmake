@@ -21,6 +21,10 @@ project(DirectXSplatInstalledConsumer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(DirectXSplat CONFIG REQUIRED)
+get_target_property(links DirectXSplat::DirectXSplat INTERFACE_LINK_LIBRARIES)
+if(links MATCHES "dxcompiler")
+  message(FATAL_ERROR "Installed DirectXSplat target should not link consumers to DXC")
+endif()
 add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE DirectXSplat::DirectXSplat)
 enable_testing()
@@ -116,6 +120,10 @@ execute_process(
 )
 if(NOT install_result EQUAL 0)
   message(FATAL_ERROR "DirectXSplat install failed")
+endif()
+
+if(EXISTS "${prefix}/bin/dxcompiler.dll" OR EXISTS "${prefix}/bin/dxil.dll")
+  message(FATAL_ERROR "DirectXSplat should not install the DXC runtime")
 endif()
 
 set(configure_command

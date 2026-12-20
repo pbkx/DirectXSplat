@@ -4,12 +4,14 @@
 #include <dxcapi.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <span>
 #include <string>
 
 #include "directxsplat/settings.h"
 #include "renderer/RendererLimits.h"
 #include "renderer/raster/GaussianShaders.h"
+#include "renderer/sort/OneSweepShaders.h"
 
 namespace directxsplat {
 namespace {
@@ -55,13 +57,14 @@ TEST_CASE("RenderSettings defaults match UI defaults") {
   CHECK_FALSE(settings.collectProjectionHistograms);
 }
 
-TEST_CASE("Embedded Gaussian shaders validate as Shader Model 6.0") {
+TEST_CASE("Embedded shaders validate against their target shader models") {
   ComPtr<IDxcUtils> utils;
   REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()))));
   ComPtr<IDxcValidator> validator;
   REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcValidator, IID_PPV_ARGS(validator.GetAddressOf()))));
 
-  auto validate = [&](std::span<const unsigned char> shader, D3D12_SHADER_VERSION_TYPE stage) {
+  auto validate = [&](std::span<const unsigned char> shader, D3D12_SHADER_VERSION_TYPE stage,
+                      uint32_t minor = 0, uint32_t threads = 0, bool native16 = false) {
     ComPtr<IDxcBlobEncoding> blob;
     REQUIRE(SUCCEEDED(utils->CreateBlobFromPinned(shader.data(), static_cast<UINT32>(shader.size()), DXC_CP_ACP,
                                                   blob.GetAddressOf())));
@@ -71,10 +74,16 @@ TEST_CASE("Embedded Gaussian shaders validate as Shader Model 6.0") {
     REQUIRE(SUCCEEDED(result->GetStatus(&status)));
     REQUIRE(SUCCEEDED(status));
 
-    const D3D12_SHADER_DESC desc = ReflectShader(utils.Get(), shader);
+    const auto reflection = CreateReflection(utils.Get(), shader);
+    D3D12_SHADER_DESC desc{};
+    REQUIRE(SUCCEEDED(reflection->GetDesc(&desc)));
     CHECK(D3D12_SHVER_GET_TYPE(desc.Version) == stage);
     CHECK(D3D12_SHVER_GET_MAJOR(desc.Version) == 6u);
-    CHECK(D3D12_SHVER_GET_MINOR(desc.Version) == 0u);
+    CHECK(D3D12_SHVER_GET_MINOR(desc.Version) == minor);
+    CHECK(((reflection->GetRequiresFlags() & D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS) != 0) == native16);
+    if (threads != 0) {
+      CHECK(reflection->GetThreadGroupSize(nullptr, nullptr, nullptr) == threads);
+    }
   };
 
   validate(embedded::kCSPrepare, D3D12_SHVER_COMPUTE_SHADER);
@@ -93,6 +102,55 @@ TEST_CASE("Embedded Gaussian shaders validate as Shader Model 6.0") {
   validate(embedded::kVSMainDepth, D3D12_SHVER_VERTEX_SHADER);
   validate(embedded::kVSProjectedDepth, D3D12_SHVER_VERTEX_SHADER);
   validate(embedded::kPSDepth, D3D12_SHVER_PIXEL_SHADER);
+
+  validate(embedded::kInitSweep, D3D12_SHVER_COMPUTE_SHADER, 0, 256);
+  validate(embedded::kGlobalHistogram, D3D12_SHVER_COMPUTE_SHADER, 0, 128);
+  validate(embedded::kScan, D3D12_SHVER_COMPUTE_SHADER, 0, 256);
+  validate(embedded::kDigitBinning1792, D3D12_SHVER_COMPUTE_SHADER, 0, 256);
+  validate(embedded::kDigitBinning1792Native16, D3D12_SHVER_COMPUTE_SHADER, 2, 256, true);
+  validate(embedded::kDigitBinning2560, D3D12_SHVER_COMPUTE_SHADER, 6, 512);
+  validate(embedded::kDigitBinning2560Native16, D3D12_SHVER_COMPUTE_SHADER, 6, 512, true);
+  validate(embedded::kDigitBinning3584, D3D12_SHVER_COMPUTE_SHADER, 0, 512);
+  validate(embedded::kDigitBinning3584Native16, D3D12_SHVER_COMPUTE_SHADER, 2, 512, true);
+  validate(embedded::kDigitBinning7680, D3D12_SHVER_COMPUTE_SHADER, 0, 512);
+  validate(embedded::kDigitBinning7680Native16, D3D12_SHVER_COMPUTE_SHADER, 2, 512, true);
+}
+
+TEST_CASE("OneSweep selects a compatible pair shader and matching partition size") {
+  DXGI_ADAPTER_DESC1 adapter{};
+  D3D12_FEATURE_DATA_D3D12_OPTIONS1 wave{};
+  wave.WaveOps = TRUE;
+  wave.WaveLaneCountMin = 32;
+  wave.WaveLaneCountMax = 32;
+  auto check = [&](uint32_t model, bool native16, uint32_t partitionSize, std::span<const unsigned char> shader) {
+    CAPTURE(adapter.DeviceId);
+    CAPTURE(model);
+    CAPTURE(native16);
+    const auto variant = SelectOneSweepVariant(adapter, static_cast<D3D_SHADER_MODEL>(model), wave, native16);
+    CHECK(variant.partitionSize == partitionSize);
+    CHECK(std::ranges::equal(variant.digitBinning, shader));
+  };
+
+  check(0x60, false, 1792, embedded::kDigitBinning1792);
+  check(0x61, true, 1792, embedded::kDigitBinning1792);
+  check(0x62, true, 1792, embedded::kDigitBinning1792Native16);
+
+  adapter.VendorId = 0x10de;
+  adapter.DeviceId = 0x1d02;
+  check(0x60, false, 3584, embedded::kDigitBinning3584);
+  check(0x62, true, 3584, embedded::kDigitBinning3584Native16);
+  adapter.DeviceId = 0x2783;
+  check(0x67, false, 7680, embedded::kDigitBinning7680);
+  check(0x67, true, 7680, embedded::kDigitBinning7680Native16);
+
+  adapter.VendorId = 0x1002;
+  adapter.DeviceId = 0x744c;
+  wave.WaveLaneCountMax = 64;
+  check(0x65, true, 1792, embedded::kDigitBinning1792Native16);
+  check(0x66, false, 2560, embedded::kDigitBinning2560);
+  check(0x66, true, 2560, embedded::kDigitBinning2560Native16);
+  wave.WaveLaneCountMin = 64;
+  check(0x67, false, 1792, embedded::kDigitBinning1792);
 }
 
 TEST_CASE("Projection reserves sort entries per wave and skips histogram work by default") {

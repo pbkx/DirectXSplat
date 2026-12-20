@@ -52,39 +52,13 @@ if(DIRECTXSPLAT_BUILD_VIEWER)
   endforeach()
 endif()
 
-set(DIRECTXSPLAT_DXCOMPILER_DLL "")
-set(DIRECTXSPLAT_DXIL_DLL "")
-file(GLOB DIRECTXSPLAT_DXCOMPILER_CANDIDATES
-  "C:/Program Files (x86)/Windows Kits/10/Redist/D3D/${DIRECTXSPLAT_ARCH_DIR}/dxcompiler.dll"
-  "C:/Program Files (x86)/Windows Kits/10/bin/*/${DIRECTXSPLAT_ARCH_DIR}/dxcompiler.dll"
-)
-list(SORT DIRECTXSPLAT_DXCOMPILER_CANDIDATES COMPARE NATURAL ORDER DESCENDING)
-foreach(candidate IN LISTS DIRECTXSPLAT_DXCOMPILER_CANDIDATES)
-  if(EXISTS "${candidate}")
-    set(DIRECTXSPLAT_DXCOMPILER_DLL "${candidate}")
-    break()
-  endif()
-endforeach()
-file(GLOB DIRECTXSPLAT_DXIL_CANDIDATES
-  "C:/Program Files (x86)/Windows Kits/10/Redist/D3D/${DIRECTXSPLAT_ARCH_DIR}/dxil.dll"
-  "C:/Program Files (x86)/Windows Kits/10/bin/*/${DIRECTXSPLAT_ARCH_DIR}/dxil.dll"
-)
-list(SORT DIRECTXSPLAT_DXIL_CANDIDATES COMPARE NATURAL ORDER DESCENDING)
-foreach(candidate IN LISTS DIRECTXSPLAT_DXIL_CANDIDATES)
-  if(EXISTS "${candidate}")
-    set(DIRECTXSPLAT_DXIL_DLL "${candidate}")
-    break()
-  endif()
-endforeach()
-set_property(GLOBAL PROPERTY DIRECTXSPLAT_DXCOMPILER_DLL "${DIRECTXSPLAT_DXCOMPILER_DLL}")
-set_property(GLOBAL PROPERTY DIRECTXSPLAT_DXIL_DLL "${DIRECTXSPLAT_DXIL_DLL}")
-
-get_filename_component(DIRECTXSPLAT_DXC_RUNTIME_DIR "${DIRECTXSPLAT_DXCOMPILER_DLL}" DIRECTORY)
+file(GLOB DIRECTXSPLAT_SDK_BIN_DIRS "C:/Program Files (x86)/Windows Kits/10/bin/*/${DIRECTXSPLAT_ARCH_DIR}")
+list(SORT DIRECTXSPLAT_SDK_BIN_DIRS COMPARE NATURAL ORDER DESCENDING)
 find_program(DIRECTXSPLAT_DXC_EXECUTABLE NAMES dxc
   HINTS
     "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/${DIRECTXSPLAT_ARCH_DIR}"
-    "${DIRECTXSPLAT_DXC_RUNTIME_DIR}"
-  DOC "DirectX Shader Compiler used to build the Gaussian shaders"
+    ${DIRECTXSPLAT_SDK_BIN_DIRS}
+  DOC "DirectX Shader Compiler used to build the Gaussian and OneSweep shaders"
   REQUIRED
 )
 
@@ -121,25 +95,6 @@ if(MSVC)
   set_source_files_properties(${DIRECTXSPLAT_THIRDPARTY_SOURCES} ${DIRECTXSPLAT_IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS /W0)
 endif()
 
-set(DIRECTXSPLAT_EMBEDDED_SHADER_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/EmbeddedShaders.h)
-add_custom_command(
-  OUTPUT ${DIRECTXSPLAT_EMBEDDED_SHADER_HEADER}
-  COMMAND ${CMAKE_COMMAND}
-    -DOUTPUT=${DIRECTXSPLAT_EMBEDDED_SHADER_HEADER}
-    -DONESWEEP_INPUT=${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/OneSweep.hlsl
-    -DSWEEP_COMMON_INPUT=${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SweepCommon.hlsl
-    -DSORT_COMMON_INPUT=${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SortCommon.hlsl
-    -P ${DIRECTXSPLAT_CMAKE_DIR}/GenerateEmbeddedShaders.cmake
-  DEPENDS
-    ${DIRECTXSPLAT_CMAKE_DIR}/GenerateEmbeddedShaders.cmake
-    ${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/OneSweep.hlsl
-    ${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SweepCommon.hlsl
-    ${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SortCommon.hlsl
-  VERBATIM
-)
-
-list(APPEND DIRECTXSPLAT_SOURCES ${DIRECTXSPLAT_EMBEDDED_SHADER_HEADER})
-
 add_library(directxsplat STATIC ${DIRECTXSPLAT_SOURCES})
 add_library(directxsplat::directxsplat ALIAS directxsplat)
 add_library(DirectXSplat::DirectXSplat ALIAS directxsplat)
@@ -149,16 +104,40 @@ foreach(entry IN ITEMS CSPrepare CSPrepareWithHistograms CSPrepareRaster CSPrepa
                        CSFillSortTail CSBuildSortMeta
                        CSBuildOneSweepDispatchArgs CSReset CSResetWithHistograms CSFinalizeDrawArgs)
   directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_compute.hlsl"
-    ${entry} cs_6_0 "${DIRECTXSPLAT_PROJECTION_SHADER}")
+    ${entry} cs_6_0 DEPENDS "${DIRECTXSPLAT_PROJECTION_SHADER}")
 endforeach()
 foreach(entry IN ITEMS VSMainBeauty VSMainDepth VSProjectedBeauty VSProjectedDepth)
   directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl"
-    ${entry} vs_6_0 "${DIRECTXSPLAT_PROJECTION_SHADER}")
+    ${entry} vs_6_0 DEPENDS "${DIRECTXSPLAT_PROJECTION_SHADER}")
 endforeach()
 foreach(entry IN ITEMS PSMainBeauty PSDepth)
   directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_SHADER_DIR}/gaussian_raster.hlsl"
-    ${entry} ps_6_0 "${DIRECTXSPLAT_PROJECTION_SHADER}")
+    ${entry} ps_6_0 DEPENDS "${DIRECTXSPLAT_PROJECTION_SHADER}")
 endforeach()
+
+function(directxsplat_compile_onesweep entry name profile)
+  directxsplat_compile_shader(directxsplat "${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/OneSweep.hlsl"
+    ${entry} ${profile} NAME ${name}
+    OPTIONS -HV 2021 -O3 -Zpr -DSHOULD_ASCEND -DKEY_UINT -DSORT_PAIRS -DPAYLOAD_UINT ${ARGN}
+    DEPENDS "${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SweepCommon.hlsl"
+            "${DIRECTXSPLAT_3RDPARTY_SHADER_DIR}/SortCommon.hlsl")
+endfunction()
+
+foreach(entry IN ITEMS InitSweep GlobalHistogram Scan)
+  directxsplat_compile_onesweep(${entry} ${entry} cs_6_0)
+endforeach()
+
+# Only DigitBinningPass depends on the pair tuning and native 16-bit offsets.
+function(directxsplat_compile_digit_binning partition profile native_profile)
+  directxsplat_compile_onesweep(DigitBinningPass DigitBinning${partition} ${profile} ${ARGN})
+  directxsplat_compile_onesweep(DigitBinningPass DigitBinning${partition}Native16 ${native_profile}
+    ${ARGN} -enable-16bit-types -DENABLE_16_BIT -Wno-conversion)
+endfunction()
+
+directxsplat_compile_digit_binning(1792 cs_6_0 cs_6_2 -DKEYS_PER_THREAD_7 -DD_DIM_256 -DPART_SIZE_1792 -DD_TOTAL_SMEM_4096)
+directxsplat_compile_digit_binning(2560 cs_6_6 cs_6_6 -DKEYS_PER_THREAD_5 -DPART_SIZE_2560 -DD_TOTAL_SMEM_4096 -DLOCK_TO_W32)
+directxsplat_compile_digit_binning(3584 cs_6_0 cs_6_2 -DKEYS_PER_THREAD_7 -DPART_SIZE_3584 -DD_TOTAL_SMEM_4096)
+directxsplat_compile_digit_binning(7680 cs_6_0 cs_6_2)
 
 set_target_properties(directxsplat PROPERTIES
   OUTPUT_NAME DirectXSplat
@@ -179,7 +158,6 @@ target_include_directories(directxsplat
     ${CMAKE_CURRENT_SOURCE_DIR}/src/app
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
-    ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>
 )
 
@@ -219,7 +197,6 @@ target_link_libraries(directxsplat
     dxgi
     dxguid
     d3dcompiler
-    dxcompiler
     windowscodecs
     ole32
     dwmapi
@@ -250,10 +227,6 @@ if(DIRECTXSPLAT_BUILD_VIEWER)
         DirectXSplat::DirectXSplat
     )
 
-    if(COMMAND directxsplat_stage_dxc_runtime)
-      directxsplat_stage_dxc_runtime(directxsplat_viewer)
-    endif()
-
     if(DIRECTXSPLAT_VIEWER_RUNTIME_COMPLETE)
       install(FILES
         ${DIRECTXSPLAT_VIEWER_RUNTIME_DLLS}
@@ -274,7 +247,7 @@ if(DIRECTXSPLAT_BUILD_VIEWER)
       RENAME README.txt
     )
 
-    if(DIRECTXSPLAT_DXCOMPILER_DLL AND DIRECTXSPLAT_DXIL_DLL AND DIRECTXSPLAT_VIEWER_RUNTIME_COMPLETE)
+    if(DIRECTXSPLAT_VIEWER_RUNTIME_COMPLETE)
       set(DIRECTXSPLAT_VIEWER_PACKAGE_NAME "DirectXSplatViewer-${PROJECT_VERSION}-win64")
       set(DIRECTXSPLAT_VIEWER_PACKAGE_DIR "${CMAKE_BINARY_DIR}/${DIRECTXSPLAT_VIEWER_PACKAGE_NAME}")
       set(DIRECTXSPLAT_VIEWER_PACKAGE_ZIP "${CMAKE_BINARY_DIR}/${DIRECTXSPLAT_VIEWER_PACKAGE_NAME}.zip")
@@ -284,17 +257,13 @@ if(DIRECTXSPLAT_BUILD_VIEWER)
         COMMAND ${CMAKE_COMMAND} -E rm -rf "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:directxsplat_viewer>" "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}/DirectXSplatViewer.exe"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DIRECTXSPLAT_DXCOMPILER_DLL}" "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}/dxcompiler.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DIRECTXSPLAT_DXIL_DLL}" "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}/dxil.dll"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DIRECTXSPLAT_VIEWER_RUNTIME_DLLS} "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DIRECTXSPLAT_ROOT_DIR}/LICENSE" "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}/LICENSE"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DIRECTXSPLAT_ROOT_DIR}/README.md" "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}/README.txt"
         COMMAND ${CMAKE_COMMAND} -E rm -f "${DIRECTXSPLAT_VIEWER_PACKAGE_ZIP}"
-        COMMAND ${CMAKE_COMMAND} -E chdir "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}" ${CMAKE_COMMAND} -E tar cf "${DIRECTXSPLAT_VIEWER_PACKAGE_ZIP}" --format=zip -- DirectXSplatViewer.exe dxcompiler.dll dxil.dll ${DIRECTXSPLAT_VIEWER_RUNTIME_NAMES} LICENSE README.txt
+        COMMAND ${CMAKE_COMMAND} -E chdir "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}" ${CMAKE_COMMAND} -E tar cf "${DIRECTXSPLAT_VIEWER_PACKAGE_ZIP}" --format=zip -- DirectXSplatViewer.exe ${DIRECTXSPLAT_VIEWER_RUNTIME_NAMES} LICENSE README.txt
         DEPENDS
           directxsplat_viewer
-          "${DIRECTXSPLAT_DXCOMPILER_DLL}"
-          "${DIRECTXSPLAT_DXIL_DLL}"
           ${DIRECTXSPLAT_VIEWER_RUNTIME_DLLS}
           "${DIRECTXSPLAT_ROOT_DIR}/LICENSE"
           "${DIRECTXSPLAT_ROOT_DIR}/README.md"
@@ -346,11 +315,3 @@ install(FILES
   ${CMAKE_CURRENT_BINARY_DIR}/DirectXSplatConfigVersion.cmake
   DESTINATION ${directxsplat_install_cmakedir}
 )
-
-if(DIRECTXSPLAT_DXCOMPILER_DLL AND DIRECTXSPLAT_DXIL_DLL)
-  install(FILES
-    ${DIRECTXSPLAT_DXCOMPILER_DLL}
-    ${DIRECTXSPLAT_DXIL_DLL}
-    DESTINATION ${CMAKE_INSTALL_BINDIR}
-  )
-endif()

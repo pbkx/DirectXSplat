@@ -14,7 +14,3 @@ target_link_libraries(DirectXSplatBench PRIVATE DirectXSplat::DirectXSplat)
 if(COMMAND directxsplat_apply_project_warnings)
   directxsplat_apply_project_warnings(DirectXSplatBench)
 endif()
-
-if(COMMAND directxsplat_stage_dxc_runtime)
-  directxsplat_stage_dxc_runtime(DirectXSplatBench)
-endif()

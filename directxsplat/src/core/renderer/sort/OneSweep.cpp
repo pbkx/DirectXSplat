@@ -1,20 +1,16 @@
 #include "renderer/sort/OneSweep.h"
 
-#include "EmbeddedShaders.h"
-
 #include <Windows.h>
 #include <d3dx12.h>
-#include <dxcapi.h>
 #include <dxgi1_6.h>
-#include <wrl/implements.h>
 
 #include <algorithm>
 #include <array>
-#include <cstring>
-#include <string>
-#include <string_view>
+#include <stdexcept>
+#include <vector>
 
 #include "GPUSorting/GPUSortingD3D12/Tuner.h"
+#include "renderer/sort/OneSweepShaders.h"
 
 namespace directxsplat {
 
@@ -22,7 +18,6 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr uint32_t kRadix = 256u;
 constexpr uint32_t kRadixPasses = 4u;
 constexpr uint32_t kGlobalHistPartitionSize = 32768u;
 constexpr uint32_t kMaxDispatchDimension = 65535u;
@@ -38,69 +33,6 @@ constexpr std::array<D3D_SHADER_MODEL, 8> kRequestedShaderModels = {
     static_cast<D3D_SHADER_MODEL>(kShaderModel60Value),
 };
 
-struct EmbeddedDxcSource {
-  const char* name = nullptr;
-  const char* source = nullptr;
-  size_t size = 0;
-};
-
-std::wstring_view Basename(std::wstring_view path) {
-  const size_t slash = path.find_last_of(L"/\\");
-  return slash == std::wstring_view::npos ? path : path.substr(slash + 1u);
-}
-
-const EmbeddedDxcSource* FindOneSweepSource(std::wstring_view filename) {
-  const std::wstring_view filenameBase = Basename(filename);
-  static constexpr EmbeddedDxcSource kSources[] = {
-      {embedded::kOneSweepShaderName, embedded::kOneSweepShaderSource, embedded::kOneSweepShaderSize},
-      {embedded::kSweepCommonShaderName, embedded::kSweepCommonShaderSource, embedded::kSweepCommonShaderSize},
-      {embedded::kSortCommonShaderName, embedded::kSortCommonShaderSource, embedded::kSortCommonShaderSize},
-  };
-  for (const EmbeddedDxcSource& source : kSources) {
-    std::wstring fullName(source.name, source.name + std::strlen(source.name));
-    const std::wstring_view fullNameView(fullName);
-    const std::wstring_view fullBase = Basename(fullNameView);
-    if (filename == fullNameView || filenameBase == fullBase) {
-      return &source;
-    }
-    if (filename.find(fullBase) != std::wstring_view::npos) {
-      return &source;
-    }
-  }
-  return nullptr;
-}
-
-class EmbeddedIncludeHandler final
-    : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
-                                          IDxcIncludeHandler> {
- public:
-  explicit EmbeddedIncludeHandler(IDxcUtils* utils) : utils_(utils) {}
-
-  HRESULT STDMETHODCALLTYPE LoadSource(LPCWSTR filename, IDxcBlob** includeSource) override {
-    if (includeSource == nullptr) {
-      return E_POINTER;
-    }
-    *includeSource = nullptr;
-    if (filename == nullptr) {
-      return E_INVALIDARG;
-    }
-    const EmbeddedDxcSource* source = FindOneSweepSource(filename);
-    if (source == nullptr) {
-      return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-    }
-    ComPtr<IDxcBlobEncoding> blob;
-    HRESULT hr = utils_->CreateBlob(source->source, static_cast<UINT32>(source->size), DXC_CP_UTF8, blob.GetAddressOf());
-    if (FAILED(hr)) {
-      return hr;
-    }
-    *includeSource = blob.Detach();
-    return S_OK;
-  }
-
- private:
-  ComPtr<IDxcUtils> utils_;
-};
-
 void UavBarrier(ID3D12GraphicsCommandList* commandList, ID3D12Resource* resource) {
   D3D12_RESOURCE_BARRIER barrier{};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -113,6 +45,40 @@ uint32_t DivRoundUp(uint32_t value, uint32_t divisor) {
 }
 
 }  // namespace
+
+OneSweepVariant SelectOneSweepVariant(const DXGI_ADAPTER_DESC1& adapter,
+                                      D3D_SHADER_MODEL shaderModel,
+                                      const D3D12_FEATURE_DATA_D3D12_OPTIONS1& wave,
+                                      bool native16) {
+  GPUSorting::DeviceInfo device{};
+  device.vendorId = adapter.VendorId;
+  device.deviceId = adapter.DeviceId;
+  device.SIMDWidth = wave.WaveLaneCountMin;
+  device.SIMDMaxWidth = wave.WaveLaneCountMax;
+  const auto tuning = Tuner::GetTuningParameters(device, GPUSorting::MODE_PAIRS);
+
+  // WaveSize(32) needs SM 6.6. Keep the dispatch and scratch sizes in sync
+  // with the generic kernel when the device cannot lock the wave size.
+  const bool canLock = shaderModel >= 0x66 && device.SIMDWidth <= 32 && device.SIMDMaxWidth >= 32;
+  const uint32_t partitionSize = tuning.shouldLockWavesTo32 && !canLock ? 1792u : tuning.partitionSize;
+  struct DigitBinningShaders {
+    uint32_t partitionSize;
+    std::span<const unsigned char> standard;
+    std::span<const unsigned char> native16;
+  };
+  static constexpr DigitBinningShaders variants[] = {
+      {1792, embedded::kDigitBinning1792, embedded::kDigitBinning1792Native16},
+      {2560, embedded::kDigitBinning2560, embedded::kDigitBinning2560Native16},
+      {3584, embedded::kDigitBinning3584, embedded::kDigitBinning3584Native16},
+      {7680, embedded::kDigitBinning7680, embedded::kDigitBinning7680Native16},
+  };
+  for (const auto& variant : variants) {
+    if (variant.partitionSize == partitionSize) {
+      return {partitionSize, native16 && shaderModel >= 0x62 ? variant.native16 : variant.standard};
+    }
+  }
+  return {};
+}
 
 struct OneSweep::Kernel {
   ComPtr<ID3D12RootSignature> rootSignature;
@@ -130,12 +96,11 @@ bool OneSweep::IsInitialized() const {
 }
 
 uint32_t OneSweep::MaxPartitionsForElementCount(uint32_t elementCount) const {
-  const uint32_t partitionSize = std::max<uint32_t>(tuning_.partitionSize, 1u);
-  return DivRoundUp(std::max<uint32_t>(elementCount, 1u), partitionSize);
+  return DivRoundUp(std::max<uint32_t>(elementCount, 1u), partitionSize_);
 }
 
 uint32_t OneSweep::PartitionSize() const {
-  return std::max<uint32_t>(tuning_.partitionSize, 1u);
+  return partitionSize_;
 }
 
 Status OneSweep::Initialize(ID3D12Device* device) try {
@@ -144,17 +109,7 @@ Status OneSweep::Initialize(ID3D12Device* device) try {
     return Status::Error("invalid OneSweep device");
   }
   device_ = device;
-  Status s = QueryDeviceInfo();
-  if (!s.ok) {
-    Shutdown();
-    return s;
-  }
-  s = BuildCompileArguments();
-  if (!s.ok) {
-    Shutdown();
-    return s;
-  }
-  s = InitializeKernels();
+  Status s = InitializeKernels();
   if (!s.ok) {
     Shutdown();
     return s;
@@ -179,18 +134,11 @@ void OneSweep::Shutdown() {
   globalHistogramKernel_.reset();
   scanKernel_.reset();
   digitBinningKernel_.reset();
-  compileArguments_.clear();
-  tuning_ = {};
-  deviceInfo_ = {};
+  partitionSize_ = 1;
   device_ = nullptr;
 }
 
-Status OneSweep::QueryDeviceInfo() {
-  if (device_ == nullptr) {
-    return Status::Error("invalid OneSweep device");
-  }
-
-  deviceInfo_ = {};
+Status OneSweep::InitializeKernels() {
   auto adapterLuid = device_->GetAdapterLuid();
   ComPtr<IDXGIFactory4> factory;
   HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(factory.GetAddressOf()));
@@ -205,13 +153,9 @@ Status OneSweep::QueryDeviceInfo() {
   }
 
   DXGI_ADAPTER_DESC1 adapterDesc{};
-  adapter->GetDesc1(&adapterDesc);
-  deviceInfo_.Description = adapterDesc.Description;
-  deviceInfo_.deviceId = adapterDesc.DeviceId;
-  deviceInfo_.vendorId = adapterDesc.VendorId;
-  deviceInfo_.dedicatedVideoMemory = adapterDesc.DedicatedVideoMemory;
-  deviceInfo_.sharedSystemMemory = adapterDesc.SharedSystemMemory;
-
+  if (FAILED(adapter->GetDesc1(&adapterDesc))) {
+    return Status::Error("failed querying OneSweep adapter");
+  }
   const bool isWarpDevice = ((adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
                             (_wcsicmp(adapterDesc.Description, L"Microsoft Basic Render Driver") == 0);
 
@@ -229,15 +173,6 @@ Status OneSweep::QueryDeviceInfo() {
     return Status::Error("OneSweep requires shader model 6.0 or newer");
   }
 
-  static constexpr const wchar_t* kShaderModelNames[] = {L"cs_6_0", L"cs_6_1", L"cs_6_2", L"cs_6_3",
-                                                           L"cs_6_4", L"cs_6_5", L"cs_6_6", L"cs_6_7"};
-  const uint32_t shaderModelIndex =
-      static_cast<uint32_t>(model.HighestShaderModel) - kShaderModel60Value;
-  if (shaderModelIndex >= _countof(kShaderModelNames)) {
-    return Status::Error("unsupported shader model for OneSweep");
-  }
-  deviceInfo_.SupportedShaderModel = kShaderModelNames[shaderModelIndex];
-
   D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
   hr = device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1));
   if (FAILED(hr)) {
@@ -250,159 +185,34 @@ Status OneSweep::QueryDeviceInfo() {
     return Status::Error("failed querying D3D12 16-bit features for OneSweep");
   }
 
-  deviceInfo_.SIMDWidth = options1.WaveLaneCountMin;
-  deviceInfo_.SIMDMaxWidth = options1.WaveLaneCountMax;
-  deviceInfo_.SIMDLaneCount = options1.TotalLaneCount;
-  deviceInfo_.SupportsWaveIntrinsics = options1.WaveOps;
-  deviceInfo_.Supports16BitTypes = options4.Native16BitShaderOpsSupported;
-  deviceInfo_.SupportsDeviceRadixSort = deviceInfo_.SIMDWidth >= 4 && deviceInfo_.SupportsWaveIntrinsics;
-  deviceInfo_.SupportsOneSweep = deviceInfo_.SupportsDeviceRadixSort && !isWarpDevice;
-  if (!deviceInfo_.SupportsOneSweep) {
+  if (!options1.WaveOps || options1.WaveLaneCountMin < 4 || isWarpDevice) {
     return Status::Error("OneSweep requires hardware wave-op support and does not run on WARP");
   }
 
-  tuning_ = Tuner::GetTuningParameters(deviceInfo_, GPUSorting::MODE_PAIRS);
-  return Status::Ok();
+  const auto variant = SelectOneSweepVariant(adapterDesc, model.HighestShaderModel, options1,
+                                             options4.Native16BitShaderOpsSupported != FALSE);
+  if (variant.digitBinning.empty()) {
+    return Status::Error("unsupported OneSweep pair tuning");
+  }
+  partitionSize_ = variant.partitionSize;
+
+  Status s = CreateKernel(embedded::kInitSweep, {4, 5, 6}, initSweepKernel_);
+  if (!s.ok) return s;
+  s = CreateKernel(embedded::kGlobalHistogram, {0, 4}, globalHistogramKernel_);
+  if (!s.ok) return s;
+  s = CreateKernel(embedded::kScan, {4, 5}, scanKernel_);
+  if (!s.ok) return s;
+  return CreateKernel(variant.digitBinning, {0, 1, 2, 3, 5, 6}, digitBinningKernel_);
 }
 
-Status OneSweep::BuildCompileArguments() {
-  compileArguments_.clear();
-
-  if (tuning_.shouldLockWavesTo32) {
-    compileArguments_.push_back(L"-DLOCK_TO_W32");
-  }
-
-  switch (tuning_.keysPerThread) {
-    case 5:
-      compileArguments_.push_back(L"-DKEYS_PER_THREAD_5");
-      compileArguments_.push_back(L"-DKEYS_PER_THREAD_7");
-      break;
-    case 7:
-      compileArguments_.push_back(L"-DKEYS_PER_THREAD_7");
-      break;
-    case 15:
-      break;
-    default:
-      return Status::Error("unsupported OneSweep tuning: keysPerThread");
-  }
-
-  switch (tuning_.threadsPerThreadblock) {
-    case 256:
-      compileArguments_.push_back(L"-DD_DIM_256");
-      break;
-    case 512:
-      break;
-    default:
-      return Status::Error("unsupported OneSweep tuning: threadsPerThreadblock");
-  }
-
-  switch (tuning_.partitionSize) {
-    case 1792:
-      compileArguments_.push_back(L"-DPART_SIZE_1792");
-      break;
-    case 2560:
-      compileArguments_.push_back(L"-DPART_SIZE_2560");
-      break;
-    case 3584:
-      compileArguments_.push_back(L"-DPART_SIZE_3584");
-      break;
-    case 3840:
-      compileArguments_.push_back(L"-DPART_SIZE_3840");
-      break;
-    case 7680:
-      break;
-    default:
-      return Status::Error("unsupported OneSweep tuning: partitionSize");
-  }
-
-  switch (tuning_.totalSharedMemory) {
-    case 4096:
-      compileArguments_.push_back(L"-DD_TOTAL_SMEM_4096");
-      break;
-    case 7936:
-      break;
-    default:
-      return Status::Error("unsupported OneSweep tuning: totalSharedMemory");
-  }
-
-  compileArguments_.push_back(L"-DSHOULD_ASCEND");
-  compileArguments_.push_back(L"-DKEY_UINT");
-  compileArguments_.push_back(L"-DSORT_PAIRS");
-  compileArguments_.push_back(L"-DPAYLOAD_UINT");
-  if (deviceInfo_.Supports16BitTypes) {
-    compileArguments_.push_back(L"-enable-16bit-types");
-    compileArguments_.push_back(L"-DENABLE_16_BIT");
-  }
-  compileArguments_.push_back(L"-O3");
-  return Status::Ok();
-}
-
-Status OneSweep::CompileKernel(const wchar_t* entryPoint,
-                               const std::vector<CD3DX12_ROOT_PARAMETER1>& rootParameters,
-                               std::unique_ptr<Kernel>& outKernel) {
-  outKernel.reset();
-  ComPtr<IDxcUtils> utils;
-  HRESULT hr = DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()));
-  if (FAILED(hr)) {
-    return Status::Error("failed creating DXC utils for OneSweep");
-  }
-
-  ComPtr<IDxcCompiler3> compiler;
-  hr = DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(compiler.GetAddressOf()));
-  if (FAILED(hr)) {
-    return Status::Error("failed creating DXC compiler for OneSweep");
-  }
-
-  ComPtr<IDxcBlobEncoding> sourceBlob;
-  hr = utils->CreateBlob(embedded::kOneSweepShaderSource, static_cast<UINT32>(embedded::kOneSweepShaderSize), DXC_CP_UTF8,
-                         sourceBlob.GetAddressOf());
-  if (FAILED(hr)) {
-    return Status::Error("failed creating OneSweep source blob");
-  }
-
-  std::vector<LPCWSTR> arguments;
-  std::wstring sourceNameW(embedded::kOneSweepShaderName, embedded::kOneSweepShaderName + std::strlen(embedded::kOneSweepShaderName));
-  arguments.push_back(sourceNameW.c_str());
-  arguments.push_back(L"-E");
-  arguments.push_back(entryPoint);
-  arguments.push_back(L"-T");
-  arguments.push_back(deviceInfo_.SupportedShaderModel.c_str());
-  arguments.push_back(L"-Zpr");
-  for (const std::wstring& argument : compileArguments_) {
-    arguments.push_back(argument.c_str());
-  }
-
-  DxcBuffer buffer{};
-  buffer.Ptr = sourceBlob->GetBufferPointer();
-  buffer.Size = sourceBlob->GetBufferSize();
-  buffer.Encoding = DXC_CP_UTF8;
-
-  ComPtr<EmbeddedIncludeHandler> includeHandler = Microsoft::WRL::Make<EmbeddedIncludeHandler>(utils.Get());
-
-  ComPtr<IDxcResult> result;
-  hr = compiler->Compile(&buffer, arguments.data(), static_cast<UINT32>(arguments.size()), includeHandler.Get(),
-                         IID_PPV_ARGS(result.GetAddressOf()));
-  if (FAILED(hr)) {
-    return Status::Error("failed compiling OneSweep shader");
-  }
-
-  HRESULT status = S_OK;
-  result->GetStatus(&status);
-  if (FAILED(status)) {
-    ComPtr<IDxcBlobUtf8> errors;
-    std::string message = "OneSweep shader compile failed";
-    if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(errors.GetAddressOf()), nullptr)) && errors != nullptr &&
-        errors->GetStringLength() > 0) {
-      message += ": ";
-      message += errors->GetStringPointer();
-    }
-    return Status::Error(std::move(message));
-  }
-
-  ComPtr<IDxcBlob> byteCode;
-  hr = result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(byteCode.GetAddressOf()), nullptr);
-  if (FAILED(hr)) {
-    return Status::Error("failed extracting OneSweep shader bytecode");
+Status OneSweep::CreateKernel(std::span<const unsigned char> shader,
+                              std::initializer_list<uint32_t> uavRegisters,
+                              std::unique_ptr<Kernel>& outKernel) {
+  std::vector<CD3DX12_ROOT_PARAMETER1> rootParameters(uavRegisters.size() + 1);
+  rootParameters[0].InitAsConstants(4, 0);
+  size_t index = 1;
+  for (uint32_t reg : uavRegisters) {
+    rootParameters[index++].InitAsUnorderedAccessView(reg);
   }
 
   CD3DX12_VERSIONED_ROOT_SIGNATURE_DESC signatureDesc;
@@ -410,8 +220,8 @@ Status OneSweep::CompileKernel(const wchar_t* entryPoint,
 
   ComPtr<ID3DBlob> signatureBlob;
   ComPtr<ID3DBlob> signatureErrors;
-  hr = D3DX12SerializeVersionedRootSignature(&signatureDesc, D3D_ROOT_SIGNATURE_VERSION_1_1,
-                                             signatureBlob.GetAddressOf(), signatureErrors.GetAddressOf());
+  HRESULT hr = D3DX12SerializeVersionedRootSignature(&signatureDesc, D3D_ROOT_SIGNATURE_VERSION_1_1,
+                                                     signatureBlob.GetAddressOf(), signatureErrors.GetAddressOf());
   if (FAILED(hr)) {
     return Status::Error("failed serializing OneSweep root signature");
   }
@@ -425,8 +235,7 @@ Status OneSweep::CompileKernel(const wchar_t* entryPoint,
 
   D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
   pipelineDesc.pRootSignature = kernel->rootSignature.Get();
-  pipelineDesc.CS.pShaderBytecode = byteCode->GetBufferPointer();
-  pipelineDesc.CS.BytecodeLength = byteCode->GetBufferSize();
+  pipelineDesc.CS = {shader.data(), shader.size()};
   hr = device_->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(kernel->pipelineState.GetAddressOf()));
   if (FAILED(hr)) {
     return Status::Error("failed creating OneSweep compute pipeline state");
@@ -452,47 +261,6 @@ Status OneSweep::CompileKernel(const wchar_t* entryPoint,
   return Status::Ok();
 }
 
-Status OneSweep::InitializeKernels() {
-  Status s;
-  {
-    std::vector<CD3DX12_ROOT_PARAMETER1> params(4);
-    params[0].InitAsConstants(4, 0);
-    params[1].InitAsUnorderedAccessView(4);
-    params[2].InitAsUnorderedAccessView(5);
-    params[3].InitAsUnorderedAccessView(6);
-    s = CompileKernel(L"InitSweep", params, initSweepKernel_);
-  }
-  if (!s.ok) return s;
-  {
-    std::vector<CD3DX12_ROOT_PARAMETER1> params(3);
-    params[0].InitAsConstants(4, 0);
-    params[1].InitAsUnorderedAccessView(0);
-    params[2].InitAsUnorderedAccessView(4);
-    s = CompileKernel(L"GlobalHistogram", params, globalHistogramKernel_);
-  }
-  if (!s.ok) return s;
-  {
-    std::vector<CD3DX12_ROOT_PARAMETER1> params(3);
-    params[0].InitAsConstants(4, 0);
-    params[1].InitAsUnorderedAccessView(4);
-    params[2].InitAsUnorderedAccessView(5);
-    s = CompileKernel(L"Scan", params, scanKernel_);
-  }
-  if (!s.ok) return s;
-  {
-    std::vector<CD3DX12_ROOT_PARAMETER1> params(7);
-    params[0].InitAsConstants(4, 0);
-    params[1].InitAsUnorderedAccessView(0);
-    params[2].InitAsUnorderedAccessView(1);
-    params[3].InitAsUnorderedAccessView(2);
-    params[4].InitAsUnorderedAccessView(3);
-    params[5].InitAsUnorderedAccessView(5);
-    params[6].InitAsUnorderedAccessView(6);
-    s = CompileKernel(L"DigitBinningPass", params, digitBinningKernel_);
-  }
-  return s;
-}
-
 Status OneSweep::Dispatch(const OneSweepDispatch& dispatch, OneSweepResult& outResult) const {
   outResult = {};
   if (!IsInitialized()) {
@@ -507,8 +275,7 @@ Status OneSweep::Dispatch(const OneSweepDispatch& dispatch, OneSweepResult& outR
     return Status::Error("invalid OneSweep dispatch");
   }
 
-  const uint32_t partitionSize = std::max<uint32_t>(tuning_.partitionSize, 1u);
-  const uint32_t partitions = DivRoundUp(dispatch.elementCount, partitionSize);
+  const uint32_t partitions = DivRoundUp(dispatch.elementCount, partitionSize_);
   const uint32_t globalHistPartitions = DivRoundUp(dispatch.elementCount, kGlobalHistPartitionSize);
 
   auto setKernel = [&](const Kernel& kernel) {

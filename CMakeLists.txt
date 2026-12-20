@@ -67,8 +67,16 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 include(FetchContent)
 
 function(directxsplat_compile_shader target_name source entry profile)
+  cmake_parse_arguments(SHADER "" "NAME" "OPTIONS;DEPENDS" ${ARGN})
+  if(NOT SHADER_NAME)
+    set(SHADER_NAME "${entry}")
+  endif()
+  if(NOT SHADER_OPTIONS)
+    set(SHADER_OPTIONS -HV 2018 "$<IF:$<CONFIG:Debug>,-O1,-O3>")
+  endif()
+
   set(output_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>")
-  set(header "${output_dir}/${entry}.h")
+  set(header "${output_dir}/${SHADER_NAME}.h")
   get_filename_component(dxc_dir "${DIRECTXSPLAT_DXC_EXECUTABLE}" DIRECTORY)
   set(compiler_files "${DIRECTXSPLAT_DXC_EXECUTABLE}")
   foreach(dll IN ITEMS dxcompiler.dll dxil.dll)
@@ -80,28 +88,13 @@ function(directxsplat_compile_shader target_name source entry profile)
   add_custom_command(
     OUTPUT "${header}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${output_dir}"
-    COMMAND "${DIRECTXSPLAT_DXC_EXECUTABLE}" -nologo -Ges -WX -HV 2018 "$<IF:$<CONFIG:Debug>,-O1,-O3>"
-      -T "${profile}" -E "${entry}" -Vn "k${entry}" -Fh "${header}" "${source}"
-    DEPENDS "${source}" ${compiler_files} ${ARGN}
-    COMMENT "Compiling ${entry} (${profile})"
+    COMMAND "${DIRECTXSPLAT_DXC_EXECUTABLE}" -nologo -Ges -WX ${SHADER_OPTIONS}
+      -T "${profile}" -E "${entry}" -Vn "k${SHADER_NAME}" -Fh "${header}" "${source}"
+    DEPENDS "${source}" ${compiler_files} ${SHADER_DEPENDS}
+    COMMENT "Compiling ${SHADER_NAME} (${profile})"
     VERBATIM
   )
   target_sources(${target_name} PRIVATE "${header}")
-endfunction()
-
-function(directxsplat_stage_dxc_runtime target_name)
-  get_property(_dxcompiler GLOBAL PROPERTY DIRECTXSPLAT_DXCOMPILER_DLL)
-  get_property(_dxil GLOBAL PROPERTY DIRECTXSPLAT_DXIL_DLL)
-  if(_dxcompiler AND EXISTS "${_dxcompiler}")
-    add_custom_command(TARGET ${target_name} POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dxcompiler}" "$<TARGET_FILE_DIR:${target_name}>"
-    )
-  endif()
-  if(_dxil AND EXISTS "${_dxil}")
-    add_custom_command(TARGET ${target_name} POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dxil}" "$<TARGET_FILE_DIR:${target_name}>"
-    )
-  endif()
 endfunction()
 
 FetchContent_Declare(

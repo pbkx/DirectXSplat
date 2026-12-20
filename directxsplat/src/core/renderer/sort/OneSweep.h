@@ -3,14 +3,13 @@
 #include <d3d12.h>
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
-#include <string>
-#include <vector>
+#include <span>
 
 #include <wrl/client.h>
 
 #include "directxsplat/status.h"
-#include "GPUSorting/GPUSortingD3D12/GPUSorting.h"
 
 namespace directxsplat {
 
@@ -78,16 +77,12 @@ class OneSweep {
   struct Kernel;
 
   Status InitializeKernels();
-  Status BuildCompileArguments();
-  Status CompileKernel(const wchar_t* entryPoint,
-                       const std::vector<CD3DX12_ROOT_PARAMETER1>& rootParameters,
-                       std::unique_ptr<Kernel>& outKernel);
-  Status QueryDeviceInfo();
+  Status CreateKernel(std::span<const unsigned char> shader,
+                      std::initializer_list<uint32_t> uavRegisters,
+                      std::unique_ptr<Kernel>& outKernel);
 
   ID3D12Device* device_ = nullptr;
-  GPUSorting::DeviceInfo deviceInfo_{};
-  GPUSorting::TuningParameters tuning_{};
-  std::vector<std::wstring> compileArguments_;
+  uint32_t partitionSize_ = 1;
   std::unique_ptr<Kernel> initSweepKernel_;
   std::unique_ptr<Kernel> globalHistogramKernel_;
   std::unique_ptr<Kernel> scanKernel_;
