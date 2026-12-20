@@ -130,8 +130,7 @@ class GaussianRasterPipeline {
     uint32_t gammaCorrection = 0;
     uint32_t drawCapacity = 0;
     uint32_t pairCapacity = 0;
-    uint32_t viewportWidth = 1;
-    uint32_t viewportHeight = 1;
+    float viewportOrigin[2]{};
     float backgroundColor[3]{};
     float farPlane = 0.0f;
     float frustumDilation = 0.05f;

@@ -1582,6 +1582,140 @@ TEST_CASE("Prepare, color and depth agree at the projected size and opacity cuto
   REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
 }
 
+TEST_CASE("Faint splats keep their color falloff and depth coverage in offset viewports") {
+  RenderHarness harness;
+  RendererConfig config{};
+  config.cullScreenRadius = 0.0f;
+  config.projectionBufferBudgetBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+  REQUIRE(harness.Initialize(config).ok);
+
+  D3D12_QUERY_HEAP_DESC queryDesc{};
+  queryDesc.Type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+  queryDesc.Count = 1;
+  ComPtr<ID3D12QueryHeap> queries;
+  REQUIRE(SUCCEEDED(harness.device()->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(queries.GetAddressOf()))));
+  D3D12_HEAP_PROPERTIES heap{};
+  heap.Type = D3D12_HEAP_TYPE_READBACK;
+  D3D12_RESOURCE_DESC desc{};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  desc.Width = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+  desc.Height = 1;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.SampleDesc.Count = 1;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ComPtr<ID3D12Resource> readback;
+  REQUIRE(SUCCEEDED(harness.device()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                              nullptr, IID_PPV_ARGS(readback.GetAddressOf()))));
+
+  // At z = 2, one world unit spans 32 pixels. Use byte opacity to hit 1/255 exactly.
+  RenderInput input = MakeRenderInput(65, 65);
+  input.proj.m[0] = input.proj.m[5] = 64.0f / 32.5f;
+  input.settings.gaussianScalingModifier = 1.0f;
+  input.settings.maxAxisPixels = 16.0f;
+  input.settings.outputDepth = true;
+  const Vec4 clip = Mul(input.proj, Vec4{0.0f, 0.0f, 2.0f, 1.0f});
+  auto check = [&](float sigmaX, float sigmaY, float opacity, float variance, float left, float top) {
+    CAPTURE(sigmaX);
+    CAPTURE(sigmaY);
+    CAPTURE(opacity);
+    CAPTURE(variance);
+    CAPTURE(left);
+    CAPTURE(top);
+    Gaussian gaussian = MakeGaussian({0.0f, 0.0f, 2.0f}, 1.25f, 0.0f, 0.0f);
+    gaussian.scale = {sigmaX / 32.0f, sigmaY / 32.0f, 0.125f};
+    gaussian.opacity = std::log(opacity / (255.0f - opacity));
+    Scene scene{};
+    scene.vramFormat.rgbaFormat = VramAttributeFormat::Uint8;
+    scene.splatSets.resize(1);
+    scene.splatSets[0].gaussians.push_back(gaussian);
+    UploadedSceneHandle handle{};
+    REQUIRE(harness.renderer().CreateUploadedScene(scene, handle).ok);
+
+    const float sx = std::sqrt(sigmaX * sigmaX + variance);
+    const float sy = std::sqrt(sigmaY * sigmaY + variance);
+    const float peak = opacity * sigmaX * sigmaY / (sx * sy);
+    const float axisX = std::clamp(std::sqrt(8.0f) * sx, 0.5f, input.settings.maxAxisPixels);
+    const float axisY = std::clamp(std::sqrt(8.0f) * sy, 0.5f, input.settings.maxAxisPixels);
+    std::array<uint64_t, 2> invocations{};
+    for (auto degree : {ShadingDegree::Dc, ShadingDegree::Degree3}) {
+      CAPTURE(degree);
+      const auto context = harness.FrameContext();
+      input.frameIndex = context.frameIndex;
+      input.settings.shadingDegree = degree;
+      input.settings.antialiasing = variance > 0.0f;
+      input.settings.antialiasingStrength = variance / 0.3f;
+      REQUIRE(harness.renderer().PrepareSceneForRender(handle, input, context).ok);
+      OffscreenFrame frame{};
+      REQUIRE(harness.CreateOffscreenFrame(96, 96, frame, DXGI_FORMAT_R8G8B8A8_UNORM, true).ok);
+      frame.binding.viewport = {left, top, 65.0f, 65.0f, 0.0f, 1.0f};
+      REQUIRE(harness.ResetCommandList().ok);
+      auto* list = harness.commandList();
+      list->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+      RenderResult result{};
+      REQUIRE(harness.renderer().Render(list, frame.binding, handle, input, context, result).ok);
+      list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+      list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, readback.Get(), 0);
+      harness.QueueColorReadback(frame);
+      harness.QueueReadback(list, frame.depth);
+      REQUIRE(harness.ExecuteAndWait(result.submission.uploadSyncPoint).ok);
+      CHECK(result.stats.projectionBufferBytes == (degree == ShadingDegree::Dc ? 0u : config.projectionBufferBudgetBytes));
+      void* mapped = nullptr;
+      REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
+      const auto stats = *static_cast<const D3D12_QUERY_DATA_PIPELINE_STATISTICS*>(mapped);
+      readback->Unmap(0, nullptr);
+      CHECK(stats.IAPrimitives == 4u);
+      invocations[degree == ShadingDegree::Dc ? 0 : 1] = stats.PSInvocations;
+
+      const auto color = harness.ReadbackColor(frame);
+      const auto depth = harness.ReadbackPixels<float>(frame.depth);
+      REQUIRE(color.size() == 96u * 96u * 4u);
+      REQUIRE(depth.size() == 96u * 96u);
+      size_t colorErrors = 0;
+      size_t depthErrors = 0;
+      for (size_t i = 0; i < depth.size(); ++i) {
+        const float x = (static_cast<float>(i % 96) - left - 32.0f) / axisX;
+        const float y = (static_cast<float>(i / 96) - top - 32.0f) / axisY;
+        const float r2 = x * x + y * y;
+        const float alpha = peak * std::exp(-4.0f * r2);
+        const bool covered = r2 <= 1.0f && alpha >= 1.0f;
+        const uint8_t red = color[i * 4u];
+        if ((red != 0u) != covered || (covered && std::abs(red - alpha) > 1.0f)) {
+          ++colorErrors;
+        }
+        if (depth[i] != doctest::Approx(covered ? clip.z / clip.w : 1.0f)) {
+          ++depthErrors;
+        }
+      }
+      CHECK(colorErrors == 0u);
+      CHECK(depthErrors == 0u);
+    }
+    REQUIRE(harness.renderer().DestroyUploadedScene(handle).ok);
+    return invocations;
+  };
+
+  // The center survives at the cutoff. A quarter-pixel splat can cover just one sample or none.
+  check(0.25f, 0.25f, 1.0f, 0.0f, 11.0f, 7.0f);
+  check(1.0f, 1.0f, 1.0f, 0.0f, 11.0f, 7.0f);
+  check(0.25f, 0.25f, 2.0f, 0.0f, 11.25f, 7.0f);
+  check(0.25f, 0.25f, 2.0f, 0.0f, 11.3125f, 7.0f);
+  check(0.5f, 0.125f, 4.0f, 0.0f, 11.0f, 7.25f);
+  check(0.5f, 0.5f, 4.0f, 0.3f, 11.25f, 7.5f);
+  check(8.0f, 4.0f, 16.0f, 0.0f, 0.0f, 0.0f);
+  check(8.0f, 4.0f, 16.0f, 0.3f, 11.25f, 7.5f);
+  check(8.0f, 4.0f, 240.0f, 0.0f, 11.25f, 7.5f);
+
+  // Both splats have the same filtered axes. Antialiasing drops the peak
+  // opacity of the second splat from 128/255 to 2/255.
+  const auto full = check(8.0f, 8.0f, 128.0f, 0.0f, 11.25f, 7.5f);
+  const auto faint = check(1.0f, 1.0f, 128.0f, 63.0f, 11.25f, 7.5f);
+  for (size_t i = 0; i < full.size(); ++i) {
+    CHECK(faint[i] > 0u);
+    CHECK(faint[i] < full[i]);
+  }
+  REQUIRE_MESSAGE(harness.DeviceRemovedReason() == S_OK, harness.DebugMessages());
+}
+
 TEST_CASE("Renderer toggles projection histograms while preserving pixels, visible counts and GPU timing") {
   RenderHarness harness;
   const Status init = harness.Initialize();

@@ -36,8 +36,7 @@ cbuffer PrepConstants : register(b0) {
   uint gGammaCorrection;
   uint gDrawCapacity;
   uint gPairCapacity;
-  uint gViewportWidth;
-  uint gViewportHeight;
+  float2 gViewportOrigin;
   float3 gBackgroundColor;
   float gFarPlane;
   float gFrustumDilation;

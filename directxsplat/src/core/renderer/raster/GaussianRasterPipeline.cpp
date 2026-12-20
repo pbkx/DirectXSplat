@@ -3562,8 +3562,8 @@ Status GaussianRasterPipeline::Render(ID3D12GraphicsCommandList* commandList,
   prepBase.gammaCorrection = renderType == RenderType::Color && input.settings.gammaCorrection ? 1u : 0u;
   prepBase.drawCapacity = runtime.drawCapacity;
   prepBase.pairCapacity = scratch->sortPairCapacity;
-  prepBase.viewportWidth = std::max<uint32_t>(input.viewportWidth, 1u);
-  prepBase.viewportHeight = std::max<uint32_t>(input.viewportHeight, 1u);
+  prepBase.viewportOrigin[0] = target.viewport.TopLeftX;
+  prepBase.viewportOrigin[1] = target.viewport.TopLeftY;
   prepBase.backgroundColor[0] = input.settings.backgroundColor.x;
   prepBase.backgroundColor[1] = input.settings.backgroundColor.y;
   prepBase.backgroundColor[2] = input.settings.backgroundColor.z;

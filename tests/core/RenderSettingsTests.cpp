@@ -146,6 +146,7 @@ TEST_CASE("Prepare and raster shaders share projection constants and packed scen
     checkOffset("gShadingDegree", 192u);
     checkOffset("gPositiveViewSpaceZ", 196u);
     checkOffset("gGammaCorrection", 204u);
+    checkOffset("gViewportOrigin", 216u);
     checkOffset("gBackgroundColor", 224u);
     checkOffset("gSceneGaussianStride", 244u);
     checkOffset("gRgbaOffset", 256u);
