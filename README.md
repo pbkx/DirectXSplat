@@ -521,27 +521,29 @@ DirectXSplat is licensed under the [MIT License](LICENSE), copyright (c) 2026 pb
 
 ## 3rd-Party Licenses
 
+The viewer ZIP and the installed library include the third-party licenses in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+
 | Library | URL | License |
-|--------------|---------|--|
+|---|---|---|
 | **Microsoft D3DX12 helper headers** | https://github.com/microsoft/DirectX-Headers | [MIT](https://github.com/microsoft/DirectX-Headers/blob/main/LICENSE) |
 | **ghc::filesystem** | https://github.com/gulrak/filesystem | [MIT](https://github.com/gulrak/filesystem/blob/master/LICENSE) |
-| **miniz** | https://github.com/richgel999/miniz | [Unlicense / Public Domain](https://github.com/richgel999/miniz/blob/master/LICENSE) |
+| **miniz** | https://github.com/richgel999/miniz | [MIT and Unlicense](THIRD_PARTY_NOTICES.txt) |
 | **stb_image** | https://github.com/nothings/stb | [MIT or Public Domain](https://github.com/nothings/stb/blob/master/LICENSE) |
-| **GPUSorting** | https://github.com/b0nes164/GPUSorting | [MIT](3rdparty/GPUSorting/LICENSE) |
+| **GPUSorting** | https://github.com/b0nes164/GPUSorting | [MIT](THIRD_PARTY_NOTICES.txt) |
 
 The bundled GPUSorting package also includes notices for incorporated third-party components:
 
 | Project | URL | License |
-|--------------|---------|--|
-| **FidelityFX SDK** | https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK | [MIT](3rdparty/GPUSorting/LICENSE) |
-| **CUB** | https://github.com/NVIDIA/cub | [BSD 3-Clause](3rdparty/GPUSorting/LICENSE) |
-| **DirectStorage** | https://github.com/microsoft/DirectStorage | [MIT](3rdparty/GPUSorting/LICENSE) |
-| **bb_segsort** | https://github.com/vtsynergy/bb_segsort | [LGPL 2.1](3rdparty/GPUSorting/LICENSE) |
+|---|---|---|
+| **FidelityFX SDK** | https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK | [MIT](THIRD_PARTY_NOTICES.txt) |
+| **CUB** | https://github.com/NVIDIA/cub | [BSD 3-Clause](THIRD_PARTY_NOTICES.txt) |
+| **DirectStorage** | https://github.com/microsoft/DirectStorage | [MIT](THIRD_PARTY_NOTICES.txt) |
 
 Additional dependencies fetched by CMake:
 
 | Library | URL | License |
-|--------------|---------|--|
+|---|---|---|
 | **nlohmann/json** | https://github.com/nlohmann/json | [MIT](https://github.com/nlohmann/json/blob/develop/LICENSE.MIT) |
+| **zstd** | https://github.com/facebook/zstd | [BSD 3-Clause](https://github.com/facebook/zstd/blob/v1.5.7/LICENSE) |
 | **Dear ImGui** | https://github.com/ocornut/imgui | [MIT](https://github.com/ocornut/imgui/blob/master/LICENSE.txt) |
 | **doctest** | https://github.com/doctest/doctest | [MIT](https://github.com/doctest/doctest/blob/master/LICENSE.txt) |

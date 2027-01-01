@@ -118,6 +118,22 @@ if(NOT install_result EQUAL 0)
   message(FATAL_ERROR "DirectXSplat install failed")
 endif()
 
+file(GLOB_RECURSE notices "${prefix}/THIRD_PARTY_NOTICES.txt")
+list(LENGTH notices notice_count)
+if(NOT notice_count EQUAL 1)
+  message(FATAL_ERROR "Expected one installed THIRD_PARTY_NOTICES.txt")
+endif()
+get_filename_component(docdir "${notices}" DIRECTORY)
+foreach(name IN ITEMS LICENSE THIRD_PARTY_NOTICES.txt)
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E compare_files "${CMAKE_CURRENT_LIST_DIR}/../${name}" "${docdir}/${name}"
+    RESULT_VARIABLE compare_result
+  )
+  if(NOT compare_result EQUAL 0)
+    message(FATAL_ERROR "Installed ${name} is missing or differs from the source file")
+  endif()
+endforeach()
+
 file(GLOB_RECURSE compiler_dlls "${prefix}/dxcompiler.dll" "${prefix}/dxil.dll" "${prefix}/d3dcompiler*.dll")
 if(compiler_dlls)
   message(FATAL_ERROR "DirectXSplat installed shader compiler DLLs: ${compiler_dlls}")

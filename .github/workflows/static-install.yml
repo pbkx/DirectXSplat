@@ -70,6 +70,8 @@ jobs:
         run: |
           $prefix = "$env:RUNNER_TEMP/directxsplat-package"
           $required = @(
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.txt",
             "include/directxsplat/bounding.h",
             "include/directxsplat/context.h",
             "include/directxsplat/directxsplat.h",

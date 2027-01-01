@@ -63,7 +63,8 @@ jobs:
             "vcruntime140.dll",
             "vcruntime140_1.dll",
             "LICENSE",
-            "README.txt"
+            "README.txt",
+            "THIRD_PARTY_NOTICES.txt"
           )
           $files = Get-ChildItem -Path $extract -File | ForEach-Object { $_.Name }
           $missing = $required | Where-Object { $_ -notin $files }
@@ -74,6 +75,10 @@ jobs:
           $nested = Get-ChildItem -Path $extract -Directory
           if ($nested.Count -ne 0) {
             throw "Viewer ZIP must not contain directories: $($nested.Name -join ', ')"
+          }
+          $notices = Join-Path $extract "THIRD_PARTY_NOTICES.txt"
+          if ((Get-FileHash -LiteralPath $notices).Hash -ne (Get-FileHash -LiteralPath "THIRD_PARTY_NOTICES.txt").Hash) {
+            throw "Viewer ZIP contains incorrect third-party notices"
           }
 
       - name: Upload viewer ZIP artifact

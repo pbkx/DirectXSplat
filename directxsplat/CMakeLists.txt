@@ -213,6 +213,18 @@ target_link_libraries(directxsplat
     comdlg32
 )
 
+set(DIRECTXSPLAT_LICENSE_FILES
+  "${DIRECTXSPLAT_ROOT_DIR}/LICENSE"
+  "${DIRECTXSPLAT_ROOT_DIR}/THIRD_PARTY_NOTICES.txt"
+)
+
+# Keep a parent project's license and README intact when installed as a subproject.
+set(directxsplat_install_docdir ".")
+if(NOT PROJECT_IS_TOP_LEVEL)
+  set(directxsplat_install_docdir "${CMAKE_INSTALL_DATAROOTDIR}/doc/DirectXSplat")
+endif()
+install(FILES ${DIRECTXSPLAT_LICENSE_FILES} DESTINATION "${directxsplat_install_docdir}")
+
 if(DIRECTXSPLAT_BUILD_VIEWER)
   if(NOT WIN32)
     message(STATUS "directxsplat_viewer skipped: requires WIN32")
@@ -247,12 +259,8 @@ if(DIRECTXSPLAT_BUILD_VIEWER)
       RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
     install(FILES
-      ${DIRECTXSPLAT_ROOT_DIR}/LICENSE
-      DESTINATION .
-    )
-    install(FILES
       ${DIRECTXSPLAT_ROOT_DIR}/README.md
-      DESTINATION .
+      DESTINATION "${directxsplat_install_docdir}"
       RENAME README.txt
     )
 
@@ -271,15 +279,17 @@ if(DIRECTXSPLAT_BUILD_VIEWER)
           "-DDIRECTXSPLAT_EXECUTABLE=${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}/DirectXSplatViewer.exe"
           -P "${DIRECTXSPLAT_CMAKE_DIR}/CheckRuntimeImports.cmake"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DIRECTXSPLAT_VIEWER_RUNTIME_DLLS} "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DIRECTXSPLAT_ROOT_DIR}/LICENSE" "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}/LICENSE"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DIRECTXSPLAT_LICENSE_FILES} "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DIRECTXSPLAT_ROOT_DIR}/README.md" "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}/README.txt"
         COMMAND ${CMAKE_COMMAND} -E rm -f "${DIRECTXSPLAT_VIEWER_PACKAGE_ZIP}"
-        COMMAND ${CMAKE_COMMAND} -E chdir "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}" ${CMAKE_COMMAND} -E tar cf "${DIRECTXSPLAT_VIEWER_PACKAGE_ZIP}" --format=zip -- DirectXSplatViewer.exe ${DIRECTXSPLAT_VIEWER_RUNTIME_NAMES} LICENSE README.txt
+        COMMAND ${CMAKE_COMMAND} -E chdir "${DIRECTXSPLAT_VIEWER_PACKAGE_DIR}"
+          ${CMAKE_COMMAND} -E tar cf "${DIRECTXSPLAT_VIEWER_PACKAGE_ZIP}" --format=zip --
+          DirectXSplatViewer.exe ${DIRECTXSPLAT_VIEWER_RUNTIME_NAMES} LICENSE README.txt THIRD_PARTY_NOTICES.txt
         DEPENDS
           directxsplat_viewer
           "${DIRECTXSPLAT_CMAKE_DIR}/CheckRuntimeImports.cmake"
           ${DIRECTXSPLAT_VIEWER_RUNTIME_DLLS}
-          "${DIRECTXSPLAT_ROOT_DIR}/LICENSE"
+          ${DIRECTXSPLAT_LICENSE_FILES}
           "${DIRECTXSPLAT_ROOT_DIR}/README.md"
         VERBATIM
       )
