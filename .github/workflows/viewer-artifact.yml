@@ -10,7 +10,7 @@ on:
       - main
       - master
     tags:
-      - v0.1.*
+      - v*
   workflow_dispatch:
 
 permissions:
@@ -36,6 +36,21 @@ jobs:
           -DDIRECTXSPLAT_BUILD_TESTS=OFF
           -DDIRECTXSPLAT_ENABLE_WARNINGS=ON
 
+      - name: Read viewer package version
+        run: |
+          $cache = Get-Content -Raw -LiteralPath "build/viewer-package/CMakeCache.txt"
+          if ($cache -cnotmatch '(?m)^CMAKE_PROJECT_VERSION:STATIC=([0-9]+(?:\.[0-9]+){0,3})\r?$') {
+            throw "CMake project version is missing or invalid"
+          }
+          $version = $Matches[1]
+          $tag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and -not $tag.Equals($env:GITHUB_REF_NAME, [StringComparison]::Ordinal)) {
+            throw "Expected tag $tag for this build, got $env:GITHUB_REF_NAME"
+          }
+          $name = "DirectXSplatViewer-$version-win64"
+          "VIEWER_PACKAGE_NAME=$name" >> $env:GITHUB_ENV
+          "VIEWER_PACKAGE_ZIP=build/viewer-package/$name.zip" >> $env:GITHUB_ENV
+
       - name: Build viewer
         run: cmake --build build/viewer-package --config Release --target directxsplat_viewer --parallel
 
@@ -47,7 +62,7 @@ jobs:
 
       - name: Verify viewer ZIP
         run: |
-          $zip = "build/viewer-package/DirectXSplatViewer-0.1.2-win64.zip"
+          $zip = $env:VIEWER_PACKAGE_ZIP
           if (-not (Test-Path $zip -PathType Leaf)) {
             throw "Viewer ZIP was not created: $zip"
           }
@@ -84,17 +99,17 @@ jobs:
       - name: Upload viewer ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DirectXSplatViewer-0.1.2-win64
-          path: build/viewer-package/DirectXSplatViewer-0.1.2-win64.zip
+          name: ${{ env.VIEWER_PACKAGE_NAME }}
+          path: ${{ env.VIEWER_PACKAGE_ZIP }}
           if-no-files-found: error
 
       - name: Publish GitHub release asset
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v0.1.')
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          $zip = "build/viewer-package/DirectXSplatViewer-0.1.2-win64.zip"
+          $tag = $env:GITHUB_REF_NAME
+          $zip = $env:VIEWER_PACKAGE_ZIP
           $exe = "build/viewer-package/bin/Release/DirectXSplatViewer.exe"
           $ErrorActionPreference = "Continue"
           gh release view $tag *> $null
