@@ -62,6 +62,25 @@ Status ValidateReadbackLayout(uint32_t width, uint32_t height, uint32_t rowPitch
   return Status::Ok();
 }
 
+Status PrepareSceneForDraw(Renderer& renderer, UploadedSceneHandle sceneHandle, const RenderInput& input,
+                           const RenderFrameContext& frameContext) {
+  UploadedSceneInfo info{};
+  Status status = renderer.GetUploadedSceneInfo(sceneHandle, info);
+  if (!status.ok) {
+    return status;
+  }
+
+  // Each round uploads at least one pending chunk. Allow one final call to report zero uploads.
+  RenderPreparationResult preparation{};
+  for (uint64_t round = 0; round <= info.chunkCount; ++round) {
+    status = renderer.PrepareSceneForRender(sceneHandle, input, frameContext, &preparation);
+    if (!status.ok || preparation.stats.streamedUploads == 0) {
+      return status;
+    }
+  }
+  return Status::Error("scene upload did not finish");
+}
+
 }
 
 OwnedD3D12Runtime::~OwnedD3D12Runtime() {
@@ -422,6 +441,7 @@ StatusOr<ImageRgba8> OwnedD3D12Runtime::Draw(const GaussianSplats& splats, const
   }
 
   const CameraRenderState cameraState = CameraRenderStateFromCameraParams(camera, options.nearPlane, options.farPlane);
+  const RenderFrameContext frameContext = FrameContext();
 
   RenderInput input{};
   input.view = cameraState.view;
@@ -438,11 +458,9 @@ StatusOr<ImageRgba8> OwnedD3D12Runtime::Draw(const GaussianSplats& splats, const
   input.settings.renderType = options.renderType;
   input.settings.shadingDegree = options.shadingDegree;
   input.settings.outputDepth = options.renderType == RenderType::Depth;
-  input.frameIndex = FrameContext().frameIndex;
+  input.frameIndex = frameContext.frameIndex;
 
-  const RenderFrameContext frameContext = FrameContext();
-  RenderPreparationResult preparation{};
-  Status prepareStatus = renderer_.PrepareSceneForRender(sceneHandle, input, frameContext, &preparation);
+  Status prepareStatus = PrepareSceneForDraw(renderer_, sceneHandle, input, frameContext);
   if (!prepareStatus.ok) {
     (void)renderer_.DestroyUploadedScene(sceneHandle);
     return StatusOr<ImageRgba8>::Error(prepareStatus.message);

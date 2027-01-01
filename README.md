@@ -316,6 +316,8 @@ renderer.Initialize(context, config);
 
 Most apps can start with defaults.
 
+For screenshots and other single-frame captures, call `PrepareSceneForRender(...)` repeatedly with the same scene, input, and frame context. Stop on the first error. When `preparation.stats.streamedUploads` is zero, call `Render(...)` once. `Draw(...)` handles this automatically. The residency budget still applies.
+
 To reuse projected splats in the color and depth passes, set `config.projectionBufferBudgetBytes` before calling `Initialize(...)`. The default is zero. For color rendering with SH degree 1 through 3, the renderer can share one projection buffer across queued frames. The buffer uses 64 bytes per scene index, including gaps between chunks, rounded up to 64 KiB.
 
 If the buffer exceeds the budget or cannot be allocated or resized, the vertex shaders project the splats. `FrameStats::projectionBufferBytes` is zero on this path. Compare total GPU time on your target hardware before enabling reuse.

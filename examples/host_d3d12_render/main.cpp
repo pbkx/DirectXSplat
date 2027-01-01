@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
       directxsplat_examples::MakeRenderInput(loaded.value, target.width, target.height, frameContext.frameIndex);
 
   directxsplat::RenderPreparationResult preparation{};
-  status = renderer.PrepareSceneForRender(uploadedScene, input, frameContext, &preparation);
+  status = directxsplat_examples::PrepareSceneForCapture(renderer, uploadedScene, input, frameContext, preparation);
   if (!status.ok) {
     cleanup();
     return directxsplat_examples::PrintError("prepare scene", status);
@@ -113,8 +113,8 @@ int main(int argc, char** argv) {
     return directxsplat_examples::PrintError("render frame", renderStatus);
   }
 
-  std::cout << "Rendered " << target.width << "x" << target.height << ", visible splats "
-            << renderResult.stats.gaussiansVisible << " / " << preparation.stats.gaussiansTotal << "\n";
+  std::cout << "Rendered " << target.width << "x" << target.height << ", resident splats "
+            << preparation.stats.residentGaussians << " / " << preparation.stats.gaussiansTotal << "\n";
   cleanup();
   return 0;
 }

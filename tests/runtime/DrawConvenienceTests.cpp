@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -10,11 +11,13 @@
 namespace {
 
 std::filesystem::path MakeTempDir(const char* name) {
-  const std::filesystem::path dir = std::filesystem::temp_directory_path() / name;
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
+  const auto root = std::filesystem::temp_directory_path();
+  for (uint32_t i = 0; ; ++i) {
+    const auto dir = root / (std::string(name) + "_" + std::to_string(i));
+    if (std::filesystem::create_directory(dir)) {
+      return dir;
+    }
+  }
 }
 
 std::filesystem::path WriteTinyPly(const std::filesystem::path& dir, float depth, float logScale) {
@@ -70,6 +73,36 @@ directxsplat::CameraParams MakeCamera(uint32_t width = 64, uint32_t height = 64)
 }
 
 #if DXSPLAT_ENABLE_GPU_TESTS
+directxsplat::GaussianSplats LoadLargeSplats() {
+  const auto dir = MakeTempDir("directxsplat_draw_large");
+  const auto path = dir / "scene.splat";
+  struct SplatRecord {
+    float x, y, z;
+    float scale[3];
+    uint8_t color[4];
+    uint8_t rotation[4];
+  };
+  static_assert(sizeof(SplatRecord) == 32);
+
+  // Eleven full chunks exceed the first upload budget. Each covers a separate strip of the image.
+  constexpr uint32_t kCount = 11u * 65536u;
+  std::ofstream file(path, std::ios::binary);
+  SplatRecord splat{0.0f, 0.0f, 2.0f, {0.01f, 0.01f, 0.01f}, {255, 128, 64, 255}, {255, 128, 128, 128}};
+  for (uint32_t i = 0; i < kCount; ++i) {
+    splat.x = 1.5f * static_cast<float>(i) / (kCount - 1u) - 0.75f;
+    splat.y = static_cast<float>(i % 64u) / 128.0f - 0.25f;
+    file.write(reinterpret_cast<const char*>(&splat), sizeof(splat));
+  }
+  file.close();
+  REQUIRE(file.good());
+  auto loaded = directxsplat::LoadFromFile(path);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  REQUIRE_MESSAGE(loaded.ok(), loaded.status.message);
+  REQUIRE(loaded.value.Size() == kCount);
+  return std::move(loaded.value);
+}
+
 bool HasColor(const directxsplat::ImageRgba8& image) {
   for (size_t i = 0; i + 3 < image.pixels.size(); i += 4) {
     if (image.pixels[i] != 0 || image.pixels[i + 1] != 0 || image.pixels[i + 2] != 0) {
@@ -174,6 +207,29 @@ TEST_CASE("Draw keeps distant splats by default and clips them at an explicit fa
   REQUIRE_MESSAGE(clipped.ok(), clipped.status.message);
   REQUIRE(clipped.value.pixels.size() == visible.value.pixels.size());
   CHECK_FALSE(HasColor(clipped.value));
+}
+
+TEST_CASE("Draw renders every visible chunk on the first call") {
+  const auto splats = LoadLargeSplats();
+  directxsplat::DrawOptions options{};
+  options.width = 64;
+  options.height = 64;
+
+  const auto image = directxsplat::Draw(splats, MakeCamera(), options);
+  REQUIRE_MESSAGE(image.ok(), image.status.message);
+  REQUIRE(image.value.pixels.size() == 64u * 64u * 4u);
+
+  // The splats project from x = 8 to x = 56. Check the full span in case an interior chunk is missing.
+  std::array<bool, 64> colored{};
+  for (size_t i = 0; i < image.value.pixels.size(); i += 4) {
+    if (image.value.pixels[i] != 0) {
+      colored[(i / 4) % options.width] = true;
+    }
+  }
+  for (size_t x = 8; x < 56; ++x) {
+    CAPTURE(x);
+    CHECK(colored[x]);
+  }
 }
 
 #endif

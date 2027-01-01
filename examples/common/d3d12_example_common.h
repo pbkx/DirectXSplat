@@ -14,6 +14,7 @@
 
 #include <directxsplat/gpu_resources.h>
 #include <directxsplat/math.h>
+#include <directxsplat/renderer.h>
 #include <directxsplat/scene.h>
 #include <directxsplat/settings.h>
 #include <directxsplat/status.h>
@@ -85,6 +86,11 @@ directxsplat::RenderInput MakeRenderInput(const directxsplat::Scene& scene,
                                           uint32_t width,
                                           uint32_t height,
                                           uint64_t frameIndex);
+directxsplat::Status PrepareSceneForCapture(directxsplat::Renderer& renderer,
+                                            directxsplat::UploadedSceneHandle scene,
+                                            const directxsplat::RenderInput& input,
+                                            const directxsplat::RenderFrameContext& frameContext,
+                                            directxsplat::RenderPreparationResult& preparation);
 directxsplat::Status WritePpm(const std::filesystem::path& path,
                               const std::vector<uint8_t>& rgba,
                               uint32_t width,

@@ -392,6 +392,27 @@ directxsplat::RenderInput MakeRenderInput(const directxsplat::Scene& scene,
   return input;
 }
 
+directxsplat::Status PrepareSceneForCapture(directxsplat::Renderer& renderer,
+                                            directxsplat::UploadedSceneHandle scene,
+                                            const directxsplat::RenderInput& input,
+                                            const directxsplat::RenderFrameContext& frameContext,
+                                            directxsplat::RenderPreparationResult& preparation) {
+  directxsplat::UploadedSceneInfo info{};
+  directxsplat::Status status = renderer.GetUploadedSceneInfo(scene, info);
+  if (!status.ok) {
+    return status;
+  }
+
+  // Keep the same frame context while the renderer uploads the chunks selected for this view.
+  for (uint64_t round = 0; round <= info.chunkCount; ++round) {
+    status = renderer.PrepareSceneForRender(scene, input, frameContext, &preparation);
+    if (!status.ok || preparation.stats.streamedUploads == 0) {
+      return status;
+    }
+  }
+  return directxsplat::Status::Error("scene upload did not finish");
+}
+
 directxsplat::Status WritePpm(const std::filesystem::path& path,
                               const std::vector<uint8_t>& rgba,
                               uint32_t width,
