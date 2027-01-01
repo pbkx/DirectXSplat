@@ -78,6 +78,18 @@ class RenderHarness {
   }
 
   Status Initialize(const RendererConfig& config = {}) {
+    Status status = InitializeDevice();
+    if (!status.ok) {
+      return status;
+    }
+    status = context_.Initialize(device_.Get(), queue_.Get(), fence_.Get());
+    if (!status.ok) {
+      return status;
+    }
+    return renderer_.Initialize(context_, config);
+  }
+
+  Status InitializeDevice() {
     if (ComPtr<ID3D12Debug> debug; SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())))) {
       debug->EnableDebugLayer();
     }
@@ -164,11 +176,7 @@ class RenderHarness {
       return Status::Error("failed creating fence event");
     }
 
-    Status status = context_.Initialize(device_.Get(), queue_.Get(), fence_.Get());
-    if (!status.ok) {
-      return status;
-    }
-    return renderer_.Initialize(context_, config);
+    return Status::Ok();
   }
 
   Status ResetCommandList() {
@@ -1332,11 +1340,11 @@ TEST_CASE("Raster defers projection buffer growth until a failed render has fini
 
 TEST_CASE("OneSweep sorts unsigned keys and preserves equal-key payload order across partitions") {
   RenderHarness harness;
-  const Status init = harness.Initialize();
+  const Status init = harness.InitializeDevice();
   REQUIRE_MESSAGE(init.ok, init.message);
-  OneSweep sort;
-  const Status status = sort.Initialize(harness.device());
-  REQUIRE_MESSAGE(status.ok, status.message);
+  OneSweepDeviceInfo info{};
+  const Status query = QueryOneSweepDeviceInfo(harness.device(), info);
+  REQUIRE_MESSAGE(query.ok, query.message);
 
   auto buffer = [&](uint64_t bytes, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) {
     D3D12_HEAP_PROPERTIES heap{};
@@ -1360,8 +1368,7 @@ TEST_CASE("OneSweep sorts unsigned keys and preserves equal-key payload order ac
     return resource;
   };
 
-  const uint32_t partition = sort.PartitionSize();
-  for (const uint32_t count : {partition - 1, partition, partition + 1, 65539u}) {
+  auto checkSort = [&](const OneSweep& sort, uint32_t count) {
     CAPTURE(count);
     const uint64_t bytes = count * sizeof(uint32_t);
     const auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -1441,6 +1448,32 @@ TEST_CASE("OneSweep sorts unsigned keys and preserves equal-key payload order ac
       }
     }
     readback->Unmap(0, nullptr);
+  };
+
+  uint32_t tested = 0;
+  for (const uint32_t partition : {1792u, 2560u, 3584u, 7680u}) {
+    for (const bool native16 : {false, true}) {
+      CAPTURE(partition);
+      CAPTURE(native16);
+      const OneSweepVariant variant{partition, native16};
+      const Status support = info.CheckVariantSupport(variant);
+      if (!support.ok) {
+        MESSAGE("Skipping OneSweep ", partition, native16 ? " Native16" : " standard", ": ", support.message);
+        continue;
+      }
+
+      OneSweep sort;
+      const Status status = sort.Initialize(harness.device(), &variant);
+      REQUIRE_MESSAGE(status.ok, status.message);
+      REQUIRE(sort.PartitionSize() == partition);
+      for (const uint32_t count : {partition - 1, partition, partition + 1, 65539u}) {
+        checkSort(sort, count);
+      }
+      ++tested;
+    }
+  }
+  if (!info.IsSoftware()) {
+    CHECK(tested > 0u);
   }
 }
 

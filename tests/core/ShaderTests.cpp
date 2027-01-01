@@ -6,6 +6,8 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
+#include <source_location>
 #include <span>
 
 #include "app/render/ViewerShaders.h"
@@ -17,6 +19,20 @@ namespace directxsplat {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+bool HasShaderSignature(std::span<const unsigned char> shader) {
+  // The DXBC container starts with a four-byte tag and a 16-byte hash.
+  if (shader.size() < 20) {
+    return false;
+  }
+  const auto hash = shader.subspan(4, 16);
+  for (const int marker : {0x00, 0x01, 0x02}) {
+    if (std::ranges::all_of(hash, [marker](unsigned char byte) { return byte == marker; })) {
+      return false;
+    }
+  }
+  return true;
+}
 
 ComPtr<ID3D12ShaderReflection> CreateReflection(IDxcUtils* utils, std::span<const unsigned char> shader) {
   const DxcBuffer buffer{shader.data(), shader.size(), DXC_CP_ACP};
@@ -46,6 +62,17 @@ void CheckShaderBinding(ID3D12ShaderReflection* reflection, const char* name, D3
 
 }  // namespace
 
+TEST_CASE("Shader signatures reject empty hashes and validation bypass markers") {
+  std::array<unsigned char, 20> header{'D', 'X', 'B', 'C'};
+  for (const int marker : {0x00, 0x01, 0x02}) {
+    std::fill(header.begin() + 4, header.end(), static_cast<unsigned char>(marker));
+    CHECK_FALSE(HasShaderSignature(header));
+  }
+  header.back() = 0x03;
+  CHECK(HasShaderSignature(header));
+  CHECK_FALSE(HasShaderSignature(std::span(header).first(19)));
+}
+
 TEST_CASE("Embedded shaders validate against their target shader models") {
   ComPtr<IDxcUtils> utils;
   REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()))));
@@ -53,7 +80,11 @@ TEST_CASE("Embedded shaders validate against their target shader models") {
   REQUIRE(SUCCEEDED(DxcCreateInstance(CLSID_DxcValidator, IID_PPV_ARGS(validator.GetAddressOf()))));
 
   auto validate = [&](std::span<const unsigned char> shader, D3D12_SHADER_VERSION_TYPE stage,
-                      uint32_t minor = 0, uint32_t threads = 0, bool native16 = false) {
+                      uint32_t minor = 0, uint32_t threads = 0, bool native16 = false,
+                      std::source_location location = std::source_location::current()) {
+    CAPTURE(location.line());
+    REQUIRE(HasShaderSignature(shader));
+
     ComPtr<IDxcBlobEncoding> blob;
     REQUIRE(SUCCEEDED(utils->CreateBlobFromPinned(shader.data(), static_cast<UINT32>(shader.size()), DXC_CP_ACP,
                                                   blob.GetAddressOf())));
@@ -138,8 +169,9 @@ TEST_CASE("Viewer shaders match the camera and ImGui root signatures") {
 }
 
 TEST_CASE("OneSweep selects a compatible pair shader and matching partition size") {
-  DXGI_ADAPTER_DESC1 adapter{};
-  D3D12_FEATURE_DATA_D3D12_OPTIONS1 wave{};
+  OneSweepDeviceInfo info{};
+  auto& adapter = info.adapter;
+  auto& wave = info.wave;
   wave.WaveOps = TRUE;
   wave.WaveLaneCountMin = 32;
   wave.WaveLaneCountMax = 32;
@@ -147,9 +179,12 @@ TEST_CASE("OneSweep selects a compatible pair shader and matching partition size
     CAPTURE(adapter.DeviceId);
     CAPTURE(model);
     CAPTURE(native16);
-    const auto variant = SelectOneSweepVariant(adapter, static_cast<D3D_SHADER_MODEL>(model), wave, native16);
+    info.shaderModel = static_cast<D3D_SHADER_MODEL>(model);
+    info.native16 = native16;
+    const auto variant = SelectOneSweepVariant(info);
+    CHECK(info.CheckVariantSupport(variant).ok);
     CHECK(variant.partitionSize == partitionSize);
-    CHECK(std::ranges::equal(variant.digitBinning, shader));
+    CHECK(std::ranges::equal(OneSweepDigitBinningShader(variant), shader));
   };
 
   check(0x60, false, 1792, embedded::kDigitBinning1792);
@@ -164,14 +199,59 @@ TEST_CASE("OneSweep selects a compatible pair shader and matching partition size
   check(0x67, false, 7680, embedded::kDigitBinning7680);
   check(0x67, true, 7680, embedded::kDigitBinning7680Native16);
 
+  wave.WaveLaneCountMin = 16;
+  check(0x67, true, 1792, embedded::kDigitBinning1792Native16);
+  adapter.DeviceId = 0x1d02;
+  check(0x60, false, 1792, embedded::kDigitBinning1792);
+
   adapter.VendorId = 0x1002;
   adapter.DeviceId = 0x744c;
+  check(0x66, true, 2560, embedded::kDigitBinning2560Native16);
+  wave.WaveLaneCountMin = 32;
   wave.WaveLaneCountMax = 64;
   check(0x65, true, 1792, embedded::kDigitBinning1792Native16);
   check(0x66, false, 2560, embedded::kDigitBinning2560);
   check(0x66, true, 2560, embedded::kDigitBinning2560Native16);
   wave.WaveLaneCountMin = 64;
   check(0x67, false, 1792, embedded::kDigitBinning1792);
+}
+
+TEST_CASE("OneSweep only skips variants that the device cannot run") {
+  OneSweepDeviceInfo info{};
+  info.shaderModel = static_cast<D3D_SHADER_MODEL>(0x66);
+  info.wave.WaveOps = TRUE;
+  info.wave.WaveLaneCountMin = 32;
+  info.wave.WaveLaneCountMax = 64;
+  for (const uint32_t partition : {1792u, 2560u, 3584u, 7680u}) {
+    CAPTURE(partition);
+    info.native16 = false;
+    CHECK(info.CheckVariantSupport({partition, false}).ok);
+    CHECK_FALSE(info.CheckVariantSupport({partition, true}).ok);
+    info.native16 = true;
+    CHECK(info.CheckVariantSupport({partition, true}).ok);
+  }
+  info.shaderModel = static_cast<D3D_SHADER_MODEL>(0x51);
+  CHECK_FALSE(info.CheckVariantSupport({1792, false}).ok);
+  info.shaderModel = static_cast<D3D_SHADER_MODEL>(0x61);
+  CHECK(info.CheckVariantSupport({1792, false}).ok);
+  CHECK_FALSE(info.CheckVariantSupport({1792, true}).ok);
+  info.shaderModel = static_cast<D3D_SHADER_MODEL>(0x65);
+  CHECK_FALSE(info.CheckVariantSupport({2560, false}).ok);
+  CHECK_FALSE(info.CheckVariantSupport({2560, true}).ok);
+  info.shaderModel = static_cast<D3D_SHADER_MODEL>(0x66);
+  info.wave.WaveLaneCountMin = 64;
+  CHECK_FALSE(info.CheckVariantSupport({2560, false}).ok);
+  CHECK(info.CheckVariantSupport({7680, true}).ok);
+  info.wave.WaveLaneCountMin = info.wave.WaveLaneCountMax = 16;
+  CHECK(info.CheckVariantSupport({1792, true}).ok);
+  CHECK_FALSE(info.CheckVariantSupport({2560, false}).ok);
+  CHECK_FALSE(info.CheckVariantSupport({3584, false}).ok);
+  CHECK_FALSE(info.CheckVariantSupport({7680, true}).ok);
+  info.wave.WaveOps = FALSE;
+  CHECK_FALSE(info.CheckVariantSupport({1792, false}).ok);
+  info.wave.WaveOps = TRUE;
+  info.adapter.Flags = DXGI_ADAPTER_FLAG_SOFTWARE;
+  CHECK_FALSE(info.CheckVariantSupport({1792, false}).ok);
 }
 
 TEST_CASE("Projection reserves sort entries per wave and skips histogram work by default") {

@@ -1,10 +1,8 @@
 #pragma once
 
-#include <d3d12.h>
-#include <dxgi.h>
-
-#include <cstdint>
 #include <span>
+
+#include "renderer/sort/OneSweep.h"
 
 namespace directxsplat {
 
@@ -24,14 +22,6 @@ namespace embedded {
 
 }  // namespace embedded
 
-struct OneSweepVariant {
-  uint32_t partitionSize = 0;
-  std::span<const unsigned char> digitBinning;
-};
-
-OneSweepVariant SelectOneSweepVariant(const DXGI_ADAPTER_DESC1& adapter,
-                                      D3D_SHADER_MODEL shaderModel,
-                                      const D3D12_FEATURE_DATA_D3D12_OPTIONS1& wave,
-                                      bool native16);
+std::span<const unsigned char> OneSweepDigitBinningShader(OneSweepVariant variant);
 
 }  // namespace directxsplat

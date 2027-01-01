@@ -46,21 +46,64 @@ uint32_t DivRoundUp(uint32_t value, uint32_t divisor) {
 
 }  // namespace
 
-OneSweepVariant SelectOneSweepVariant(const DXGI_ADAPTER_DESC1& adapter,
-                                      D3D_SHADER_MODEL shaderModel,
-                                      const D3D12_FEATURE_DATA_D3D12_OPTIONS1& wave,
-                                      bool native16) {
+bool OneSweepDeviceInfo::IsSoftware() const {
+  return (adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+         _wcsicmp(adapter.Description, L"Microsoft Basic Render Driver") == 0;
+}
+
+bool OneSweepDeviceInfo::CanLockWavesTo32() const {
+  return shaderModel >= 0x66 && wave.WaveLaneCountMin <= 32 && wave.WaveLaneCountMax >= 32;
+}
+
+bool OneSweepDeviceInfo::SupportsNative16() const {
+  return native16 && shaderModel >= 0x62;
+}
+
+Status OneSweepDeviceInfo::CheckVariantSupport(OneSweepVariant variant) const {
+  const bool software = IsSoftware();
+  if (!software && static_cast<uint32_t>(shaderModel) < kShaderModel60Value) {
+    return Status::Error("OneSweep requires shader model 6.0 or newer");
+  }
+  if (software || !wave.WaveOps || wave.WaveLaneCountMin < 4) {
+    return Status::Error("OneSweep requires hardware wave-op support and does not run on WARP");
+  }
+  if (variant.partitionSize == 2560 && !CanLockWavesTo32()) {
+    return Status::Error("OneSweep 2560 requires shader model 6.6 and 32-lane waves");
+  }
+  // At 16 lanes the unlocked 512-thread kernels need 32 histograms of 256
+  // entries. Neither kernel has room for 8192 entries in shared memory.
+  if ((variant.partitionSize == 3584 || variant.partitionSize == 7680) &&
+      wave.WaveLaneCountMin <= 16 && wave.WaveLaneCountMax >= 16) {
+    return Status::Error("OneSweep partition does not support 16-lane waves");
+  }
+  if (variant.native16 && !SupportsNative16()) {
+    return Status::Error("OneSweep native 16-bit offsets require shader model 6.2 and native 16-bit operations");
+  }
+  return Status::Ok();
+}
+
+OneSweepVariant SelectOneSweepVariant(const OneSweepDeviceInfo& info) {
+  // The tuner divides the thread count by the minimum wave size.
+  if (info.wave.WaveLaneCountMin == 0) {
+    return {};
+  }
   GPUSorting::DeviceInfo device{};
-  device.vendorId = adapter.VendorId;
-  device.deviceId = adapter.DeviceId;
-  device.SIMDWidth = wave.WaveLaneCountMin;
-  device.SIMDMaxWidth = wave.WaveLaneCountMax;
+  device.vendorId = info.adapter.VendorId;
+  device.deviceId = info.adapter.DeviceId;
+  device.SIMDWidth = info.wave.WaveLaneCountMin;
+  device.SIMDMaxWidth = info.wave.WaveLaneCountMax;
   const auto tuning = Tuner::GetTuningParameters(device, GPUSorting::MODE_PAIRS);
 
-  // WaveSize(32) needs SM 6.6. Keep the dispatch and scratch sizes in sync
-  // with the generic kernel when the device cannot lock the wave size.
-  const bool canLock = shaderModel >= 0x66 && device.SIMDWidth <= 32 && device.SIMDMaxWidth >= 32;
-  const uint32_t partitionSize = tuning.shouldLockWavesTo32 && !canLock ? 1792u : tuning.partitionSize;
+  // Keep the dispatch and scratch sizes in sync with the generic kernel
+  // when the device cannot run the tuned variant.
+  OneSweepVariant variant{tuning.partitionSize, info.SupportsNative16()};
+  if (!info.CheckVariantSupport(variant).ok) {
+    variant.partitionSize = 1792u;
+  }
+  return variant;
+}
+
+std::span<const unsigned char> OneSweepDigitBinningShader(OneSweepVariant variant) {
   struct DigitBinningShaders {
     uint32_t partitionSize;
     std::span<const unsigned char> standard;
@@ -72,9 +115,9 @@ OneSweepVariant SelectOneSweepVariant(const DXGI_ADAPTER_DESC1& adapter,
       {3584, embedded::kDigitBinning3584, embedded::kDigitBinning3584Native16},
       {7680, embedded::kDigitBinning7680, embedded::kDigitBinning7680Native16},
   };
-  for (const auto& variant : variants) {
-    if (variant.partitionSize == partitionSize) {
-      return {partitionSize, native16 && shaderModel >= 0x62 ? variant.native16 : variant.standard};
+  for (const auto& shaders : variants) {
+    if (shaders.partitionSize == variant.partitionSize) {
+      return variant.native16 ? shaders.native16 : shaders.standard;
     }
   }
   return {};
@@ -103,13 +146,10 @@ uint32_t OneSweep::PartitionSize() const {
   return partitionSize_;
 }
 
-Status OneSweep::Initialize(ID3D12Device* device) try {
+Status OneSweep::Initialize(ID3D12Device* device, const OneSweepVariant* requested) try {
   Shutdown();
-  if (device == nullptr) {
-    return Status::Error("invalid OneSweep device");
-  }
   device_ = device;
-  Status s = InitializeKernels();
+  Status s = InitializeKernels(requested);
   if (!s.ok) {
     Shutdown();
     return s;
@@ -138,8 +178,12 @@ void OneSweep::Shutdown() {
   device_ = nullptr;
 }
 
-Status OneSweep::InitializeKernels() {
-  auto adapterLuid = device_->GetAdapterLuid();
+Status QueryOneSweepDeviceInfo(ID3D12Device* device, OneSweepDeviceInfo& info) {
+  info = {};
+  if (device == nullptr) {
+    return Status::Error("invalid OneSweep device");
+  }
+  auto adapterLuid = device->GetAdapterLuid();
   ComPtr<IDXGIFactory4> factory;
   HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(factory.GetAddressOf()));
   if (FAILED(hr)) {
@@ -152,57 +196,67 @@ Status OneSweep::InitializeKernels() {
     return Status::Error("failed resolving OneSweep adapter");
   }
 
-  DXGI_ADAPTER_DESC1 adapterDesc{};
-  if (FAILED(adapter->GetDesc1(&adapterDesc))) {
+  if (FAILED(adapter->GetDesc1(&info.adapter))) {
     return Status::Error("failed querying OneSweep adapter");
   }
-  const bool isWarpDevice = ((adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
-                            (_wcsicmp(adapterDesc.Description, L"Microsoft Basic Render Driver") == 0);
+  if (info.IsSoftware()) {
+    return Status::Ok();
+  }
 
   D3D12_FEATURE_DATA_SHADER_MODEL model{};
   // Numeric values compile with SDKs that predate SM 6.7. Older runtimes require
   // retrying lower models when they reject an unknown maximum with E_INVALIDARG.
   for (const D3D_SHADER_MODEL requestedModel : kRequestedShaderModels) {
     model.HighestShaderModel = requestedModel;
-    hr = device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model));
+    hr = device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model));
     if (hr != E_INVALIDARG) {
       break;
     }
   }
-  if (FAILED(hr) || static_cast<uint32_t>(model.HighestShaderModel) < kShaderModel60Value) {
-    return Status::Error("OneSweep requires shader model 6.0 or newer");
+  if (FAILED(hr)) {
+    return Status::Error("failed querying shader model for OneSweep");
   }
 
-  D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
-  hr = device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1));
+  info.shaderModel = model.HighestShaderModel;
+  if (static_cast<uint32_t>(info.shaderModel) < kShaderModel60Value) {
+    return Status::Ok();
+  }
+  hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &info.wave, sizeof(info.wave));
   if (FAILED(hr)) {
     return Status::Error("failed querying D3D12 wave features for OneSweep");
   }
 
   D3D12_FEATURE_DATA_D3D12_OPTIONS4 options4{};
-  hr = device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &options4, sizeof(options4));
+  hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &options4, sizeof(options4));
   if (FAILED(hr)) {
     return Status::Error("failed querying D3D12 16-bit features for OneSweep");
   }
 
-  if (!options1.WaveOps || options1.WaveLaneCountMin < 4 || isWarpDevice) {
-    return Status::Error("OneSweep requires hardware wave-op support and does not run on WARP");
-  }
+  info.native16 = options4.Native16BitShaderOpsSupported != FALSE;
+  return Status::Ok();
+}
 
-  const auto variant = SelectOneSweepVariant(adapterDesc, model.HighestShaderModel, options1,
-                                             options4.Native16BitShaderOpsSupported != FALSE);
-  if (variant.digitBinning.empty()) {
+Status OneSweep::InitializeKernels(const OneSweepVariant* requested) {
+  OneSweepDeviceInfo info{};
+  Status s = QueryOneSweepDeviceInfo(device_, info);
+  if (!s.ok) return s;
+
+  const auto variant = requested != nullptr ? *requested : SelectOneSweepVariant(info);
+  s = info.CheckVariantSupport(variant);
+  if (!s.ok) return s;
+  const auto digitBinning = OneSweepDigitBinningShader(variant);
+  if (digitBinning.empty()) {
     return Status::Error("unsupported OneSweep pair tuning");
   }
   partitionSize_ = variant.partitionSize;
 
-  Status s = CreateKernel(embedded::kInitSweep, {4, 5, 6}, initSweepKernel_);
+  s = CreateKernel(embedded::kInitSweep, {4, 5, 6}, initSweepKernel_);
   if (!s.ok) return s;
   s = CreateKernel(embedded::kGlobalHistogram, {0, 4}, globalHistogramKernel_);
   if (!s.ok) return s;
   s = CreateKernel(embedded::kScan, {4, 5}, scanKernel_);
   if (!s.ok) return s;
-  return CreateKernel(variant.digitBinning, {0, 1, 2, 3, 5, 6}, digitBinningKernel_);
+  return CreateKernel(digitBinning, {0, 1, 2, 3, 5, 6}, digitBinningKernel_);
 }
 
 Status OneSweep::CreateKernel(std::span<const unsigned char> shader,

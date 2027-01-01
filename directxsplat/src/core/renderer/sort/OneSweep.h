@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d12.h>
+#include <dxgi.h>
 
 #include <cstdint>
 #include <initializer_list>
@@ -12,6 +13,26 @@
 #include "directxsplat/status.h"
 
 namespace directxsplat {
+
+struct OneSweepVariant {
+  uint32_t partitionSize = 0;
+  bool native16 = false;
+};
+
+struct OneSweepDeviceInfo {
+  DXGI_ADAPTER_DESC1 adapter{};
+  D3D_SHADER_MODEL shaderModel{};
+  D3D12_FEATURE_DATA_D3D12_OPTIONS1 wave{};
+  bool native16 = false;
+
+  bool IsSoftware() const;
+  bool CanLockWavesTo32() const;
+  bool SupportsNative16() const;
+  Status CheckVariantSupport(OneSweepVariant variant) const;
+};
+
+Status QueryOneSweepDeviceInfo(ID3D12Device* device, OneSweepDeviceInfo& info);
+OneSweepVariant SelectOneSweepVariant(const OneSweepDeviceInfo& info);
 
 struct OneSweepDispatch {
   ID3D12GraphicsCommandList* commandList = nullptr;
@@ -65,7 +86,7 @@ class OneSweep {
  public:
   OneSweep();
   ~OneSweep();
-  Status Initialize(ID3D12Device* device);
+  Status Initialize(ID3D12Device* device, const OneSweepVariant* requested = nullptr);
   void Shutdown();
   bool IsInitialized() const;
   uint32_t MaxPartitionsForElementCount(uint32_t elementCount) const;
@@ -76,7 +97,7 @@ class OneSweep {
  private:
   struct Kernel;
 
-  Status InitializeKernels();
+  Status InitializeKernels(const OneSweepVariant* requested);
   Status CreateKernel(std::span<const unsigned char> shader,
                       std::initializer_list<uint32_t> uavRegisters,
                       std::unique_ptr<Kernel>& outKernel);
