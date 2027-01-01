@@ -1055,7 +1055,8 @@ class BenchRuntime {
     while (fence_->GetCompletedValue() < fenceValue) {
       const DWORD wait = WaitForSingleObject(fenceEvent_, kFenceWaitPollMs);
       if (wait == WAIT_OBJECT_0) {
-        break;
+        // A previous wait can leave the event signaled. Check the fence again.
+        continue;
       }
       if (wait != WAIT_TIMEOUT) {
         return directxsplat::Status::Error("failed waiting for fence");

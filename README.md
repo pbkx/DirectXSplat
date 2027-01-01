@@ -10,7 +10,7 @@ This is a C++/Direct3D 12 library for rendering scenes captured via the techniqu
 
 ## Overview
 - Fast rendering: GPU-accelerated D3D12 rasterization for high performance
-- Up to 2.4x faster than [gsplat](https://github.com/nerfstudio-project/gsplat) in matched-quality resident-scene benchmarks
+- Up to 3.1x faster than [gsplat](https://github.com/nerfstudio-project/gsplat) in matched-quality resident-scene benchmarks
 - Native embeddable D3D12 renderer with host-owned device, queue, command list, fences, and render targets
 - Memory-conscious: persistent uploaded scenes and renderer-owned resource reuse
 - No CUDA dependency for DirectXSplat rendering
@@ -492,12 +492,12 @@ Tested on NVIDIA GeForce RTX 4070 SUPER, Windows 11. FPS measures resident-scene
 
 | Implementation | Dataset | #imgs | Resolution | #splats | PSNR | FPS |
 |---|---|---:|---:|---:|---:|---:|
-| DirectXSplat | bicycle | 194 | 1237x822 | 6,131,954 | 19.17 +/- 1.71 | **382.51** |
-| gsplat | bicycle | 194 | 1237x822 | 6,131,954 | 19.17 +/- 1.60 | 165.82 |
-| DirectXSplat | garden | 185 | 1297x840 | 5,834,784 | **18.99 +/- 0.75** | **319.14** |
-| gsplat | garden | 185 | 1297x840 | 5,834,784 | 18.96 +/- 0.74 | 131.68 |
-| DirectXSplat | treehill | 141 | 1267x832 | 3,783,761 | **20.24 +/- 2.64** | **491.86** |
-| gsplat | treehill | 141 | 1267x832 | 3,783,761 | 20.20 +/- 2.69 | 224.86 |
+| DirectXSplat | bicycle | 194 | 1237x822 | 6,131,954 | 19.17 +/- 1.70 | **479.07** |
+| gsplat | bicycle | 194 | 1237x822 | 6,131,954 | 19.17 +/- 1.60 | 177.26 |
+| DirectXSplat | garden | 185 | 1297x840 | 5,834,784 | **18.99 +/- 0.75** | **436.14** |
+| gsplat | garden | 185 | 1297x840 | 5,834,784 | 18.96 +/- 0.74 | 139.83 |
+| DirectXSplat | treehill | 141 | 1267x832 | 3,783,761 | 20.25 +/- 2.63 | **593.49** |
+| gsplat | treehill | 141 | 1267x832 | 3,783,761 | **20.30 +/- 2.70** | 217.00 |
 
 See [benches/README.md](benches/README.md) for setup, methodology, full results, and gsplat tuning details.
 
