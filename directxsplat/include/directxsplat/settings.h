@@ -127,7 +127,7 @@ struct RenderInput {
   uint32_t viewportWidth = 1;
   uint32_t viewportHeight = 1;
   float nearPlane = 0.1f;
-  float farPlane = 5000.0f;
+  float farPlane = DrawOptions{}.farPlane;
   Vec2 jitter{};
   bool cameraCut = false;
   uint64_t frameIndex = 0;

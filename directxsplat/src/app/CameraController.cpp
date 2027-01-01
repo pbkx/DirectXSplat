@@ -90,6 +90,11 @@ void CameraController::SetViewport(uint32_t width, uint32_t height) {
   viewportHeight_ = std::max(height, 1u);
 }
 
+void CameraController::SetClipPlanes(float nearPlane, float farPlane) {
+  state_.nearPlane = Finite(nearPlane) ? std::max(nearPlane, 0.0001f) : kDefaultCameraNearPlane;
+  state_.farPlane = Finite(farPlane) ? std::max(farPlane, state_.nearPlane + 0.001f) : kDefaultCameraFarPlane;
+}
+
 void CameraController::SetState(const CameraState& state) {
   ClearMatrixOverride();
   state_ = state;
@@ -112,9 +117,7 @@ void CameraController::SetState(const CameraState& state) {
   }
   state_.fovYRadians = Finite(state_.fovYRadians) ? std::clamp(state_.fovYRadians, 0.017453292f, 3.12413936f)
                                                    : kDefaultCameraFovYRadians;
-  state_.nearPlane = Finite(state_.nearPlane) ? std::max(state_.nearPlane, 0.0001f) : kDefaultCameraNearPlane;
-  state_.farPlane = Finite(state_.farPlane) ? std::max(state_.farPlane, state_.nearPlane + 0.001f)
-                                             : kDefaultCameraFarPlane;
+  SetClipPlanes(state_.nearPlane, state_.farPlane);
   state_.movementSpeed = Finite(state_.movementSpeed) ? std::max(state_.movementSpeed, 0.0f) : 2.5f;
   state_.rotationSpeed = Finite(state_.rotationSpeed) ? std::max(state_.rotationSpeed, 0.0f) : 1.0f;
   if (!Finite(state_.orbitPivot)) {

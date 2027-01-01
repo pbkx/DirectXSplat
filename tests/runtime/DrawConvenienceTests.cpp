@@ -17,7 +17,7 @@ std::filesystem::path MakeTempDir(const char* name) {
   return dir;
 }
 
-std::filesystem::path WriteTinyPly(const std::filesystem::path& dir) {
+std::filesystem::path WriteTinyPly(const std::filesystem::path& dir, float depth, float logScale) {
   const std::filesystem::path path = dir / "scene.ply";
   std::ofstream file(path, std::ios::binary);
   file << "ply\n"
@@ -38,13 +38,13 @@ std::filesystem::path WriteTinyPly(const std::filesystem::path& dir) {
        << "property float f_dc_1\n"
        << "property float f_dc_2\n"
        << "end_header\n"
-       << "0 0 2 0.1 0.1 0.1 1 0 0 0 1 0 0 0\n";
+       << "0 0 " << depth << " " << logScale << " " << logScale << " " << logScale << " 1 0 0 0 1 0 0 0\n";
   return path;
 }
 
-directxsplat::GaussianSplats LoadTinySplats(const char* name) {
+directxsplat::GaussianSplats LoadTinySplats(const char* name, float depth = 2.0f, float logScale = 0.1f) {
   const std::filesystem::path dir = MakeTempDir(name);
-  auto loaded = directxsplat::LoadFromPly(WriteTinyPly(dir));
+  auto loaded = directxsplat::LoadFromPly(WriteTinyPly(dir, depth, logScale));
   REQUIRE(loaded.ok());
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -68,6 +68,17 @@ directxsplat::CameraParams MakeCamera(uint32_t width = 64, uint32_t height = 64)
   };
   return camera;
 }
+
+#if DXSPLAT_ENABLE_GPU_TESTS
+bool HasColor(const directxsplat::ImageRgba8& image) {
+  for (size_t i = 0; i + 3 < image.pixels.size(); i += 4) {
+    if (image.pixels[i] != 0 || image.pixels[i + 1] != 0 || image.pixels[i + 2] != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
 
 }  // namespace
 
@@ -138,11 +149,31 @@ TEST_CASE("Draw renders a tiny scene offscreen") {
   CHECK(image.value.width == 64);
   CHECK(image.value.height == 64);
   REQUIRE(image.value.pixels.size() == 64u * 64u * 4u);
+  CHECK(HasColor(image.value));
   bool anyAlpha = false;
   for (size_t index = 3; index < image.value.pixels.size(); index += 4) {
     anyAlpha = anyAlpha || image.value.pixels[index] != 0;
   }
   CHECK(anyAlpha);
+}
+
+TEST_CASE("Draw keeps distant splats by default and clips them at an explicit far plane") {
+  const auto splats = LoadTinySplats("directxsplat_draw_distant", 50000.0f, 8.0f);
+  const auto camera = MakeCamera();
+  directxsplat::DrawOptions options{};
+  options.width = camera.width;
+  options.height = camera.height;
+
+  const auto visible = directxsplat::Draw(splats, camera, options);
+  REQUIRE_MESSAGE(visible.ok(), visible.status.message);
+  REQUIRE(visible.value.pixels.size() == 64u * 64u * 4u);
+  CHECK(HasColor(visible.value));
+
+  options.farPlane = 100.0f;
+  const auto clipped = directxsplat::Draw(splats, camera, options);
+  REQUIRE_MESSAGE(clipped.ok(), clipped.status.message);
+  REQUIRE(clipped.value.pixels.size() == visible.value.pixels.size());
+  CHECK_FALSE(HasColor(clipped.value));
 }
 
 #endif

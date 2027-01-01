@@ -52,8 +52,9 @@ std::array<const char*, 11> UiSceneLabels() {
   return {"Render type", "color", "alpha", "depth", "Background", "R", "G", "B", "scale", "projection", "dilation"};
 }
 
-std::array<const char*, 8> UiCameraLabels() {
-  return {"move speed", "turn speed", "Acceleration", "near clip", "far clip", "Show camera frames", "frame size", "index"};
+std::array<const char*, 9> UiCameraLabels() {
+  return {"move speed", "turn speed", "Acceleration", "near clip", "Infinite far", "far clip",
+          "Show camera frames", "frame size", "index"};
 }
 
 std::array<const char*, 2> UiAnimationLabels() {
@@ -644,6 +645,11 @@ void RenderCameraSection(UiFrameData& frame, UiActions& actions) {
   ImGui::SameLine();
   ImGui::TextUnformatted(labels[1]);
   cameraStateChanged |= ImGui::Checkbox(labels[2], &cameraState.useAcceleration);
+  if (cameraStateChanged) {
+    frame.camera->SetState(cameraState);
+  }
+
+  bool clipChanged = false;
   ImGui::SetNextItemWidth(128.0f);
   if (ImGui::SliderFloat("##nearclip",
                          &cameraState.nearPlane,
@@ -652,24 +658,36 @@ void RenderCameraSection(UiFrameData& frame, UiActions& actions) {
                          "%.4f",
                          ImGuiSliderFlags_Logarithmic)) {
     cameraState.farPlane = std::max(cameraState.farPlane, cameraState.nearPlane + 0.001f);
-    cameraStateChanged = true;
+    clipChanged = true;
   }
   ImGui::SameLine();
   ImGui::TextUnformatted(labels[3]);
-  ImGui::SetNextItemWidth(128.0f);
-  const float minFarPlane = std::max(1.0f, cameraState.nearPlane + 0.001f);
-  if (ImGui::SliderFloat("##farclip",
-                         &cameraState.farPlane,
-                         minFarPlane,
-                         10000.0f,
-                         "%.1f",
-                         ImGuiSliderFlags_Logarithmic)) {
-    cameraStateChanged = true;
+
+  bool infiniteFar = cameraState.farPlane >= kDefaultCameraFarPlane;
+  if (ImGui::Checkbox(labels[4], &infiniteFar)) {
+    const ImGuiID finiteFar = ImGui::GetID("##finitefar");
+    if (infiniteFar) {
+      ImGui::GetStateStorage()->SetFloat(finiteFar, cameraState.farPlane);
+      cameraState.farPlane = kDefaultCameraFarPlane;
+    } else {
+      cameraState.farPlane = ImGui::GetStateStorage()->GetFloat(finiteFar, 1000.0f);
+    }
+    clipChanged = true;
   }
-  ImGui::SameLine();
-  ImGui::TextUnformatted(labels[4]);
-  if (cameraStateChanged) {
-    frame.camera->SetState(cameraState);
+  if (!infiniteFar) {
+    ImGui::SetNextItemWidth(128.0f);
+    const float minFarPlane = std::max(1.0f, cameraState.nearPlane + 0.001f);
+    clipChanged |= ImGui::SliderFloat("##farclip",
+                                      &cameraState.farPlane,
+                                      minFarPlane,
+                                      10000.0f,
+                                      "%.1f",
+                                      ImGuiSliderFlags_Logarithmic);
+    ImGui::SameLine();
+    ImGui::TextUnformatted(labels[5]);
+  }
+  if (clipChanged) {
+    frame.camera->SetClipPlanes(cameraState.nearPlane, cameraState.farPlane);
   }
 
   ImGui::Separator();
@@ -681,11 +699,11 @@ void RenderCameraSection(UiFrameData& frame, UiActions& actions) {
   if (disabled) {
     ImGui::BeginDisabled();
   }
-  ImGui::Checkbox(labels[5], &state.showCameraFrames);
-  ImGui::SliderFloat(labels[6], &state.frameSize, 0.001f, 10.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+  ImGui::Checkbox(labels[6], &state.showCameraFrames);
+  ImGui::SliderFloat(labels[7], &state.frameSize, 0.001f, 10.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
   const int maxIndex = frame.cameraCount > 0 ? static_cast<int>(frame.cameraCount - 1u) : 0;
   int index = state.index;
-  if (ImGui::SliderInt(labels[7], &index, 0, maxIndex)) {
+  if (ImGui::SliderInt(labels[8], &index, 0, maxIndex)) {
     state.index = index;
     ClampCameraUiState(state, frame.cameraCount);
     if (actions.selectCamera) {

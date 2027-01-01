@@ -45,6 +45,7 @@ TEST_CASE("Advanced public headers expose host renderer types") {
   directxsplat::FrameStats stats{};
 
   CHECK(input.viewportWidth == 1u);
+  CHECK(input.farPlane == directxsplat::DrawOptions{}.farPlane);
   CHECK(settings.renderType == directxsplat::RenderType::Color);
   CHECK_FALSE(frameContext.HasFence());
   CHECK(target.transitionMode == directxsplat::ResourceTransitionMode::LibraryManaged);

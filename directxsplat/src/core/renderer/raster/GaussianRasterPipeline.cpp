@@ -14,6 +14,7 @@
 
 #include <DirectXPackedVector.h>
 
+#include "renderer/GpuDataPacking.h"
 #include "renderer/RendererLimits.h"
 #include "renderer/sort/OneSweep.h"
 
@@ -23,6 +24,7 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 using DirectX::PackedVector::XMConvertFloatToHalf;
+using renderer_internal::DecodeScaleValue;
 
 constexpr uint32_t kOneSweepRadix = 256u;
 constexpr uint32_t kOneSweepPassCount = 4u;
@@ -88,16 +90,6 @@ Aabb BoundsFromGaussians(const std::vector<Gaussian>& gaussians) {
     }
   }
   return ComputeAabb(points);
-}
-
-float DecodeScaleValue(float raw) {
-  if (!IsFinite(raw)) {
-    return 1e-4f;
-  }
-  if (raw <= 0.0f) {
-    return std::max(std::exp(std::clamp(raw, -14.0f, 8.0f)), 1e-4f);
-  }
-  return std::max(raw, 1e-4f);
 }
 
 uint16_t FloatToHalfBits(float v) {

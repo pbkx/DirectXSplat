@@ -15,7 +15,7 @@ TEST_CASE("DrawOptions defaults match viewer defaults") {
   CHECK(options.width == 1600);
   CHECK(options.height == 900);
   CHECK(options.nearPlane == doctest::Approx(0.1f));
-  CHECK(options.farPlane == doctest::Approx(5000.0f));
+  CHECK(options.farPlane == doctest::Approx(1.0e10f));
   CHECK(options.background[0] == doctest::Approx(0.0f));
   CHECK(options.background[1] == doctest::Approx(0.0f));
   CHECK(options.background[2] == doctest::Approx(0.0f));

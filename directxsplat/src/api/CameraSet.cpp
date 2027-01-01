@@ -201,7 +201,7 @@ Status ValidateCameraParamsForRendering(const CameraParams& camera) {
 
 CameraRenderState CameraRenderStateFromCameraParams(const CameraParams& camera, float nearPlane, float farPlane) {
   const float safeNear = Finite(nearPlane) ? std::max(nearPlane, 0.0001f) : 0.1f;
-  const float safeFar = Finite(farPlane) ? std::max(farPlane, safeNear + 0.001f) : 5000.0f;
+  const float safeFar = Finite(farPlane) ? std::max(farPlane, safeNear + 0.001f) : DrawOptions{}.farPlane;
   const float zRange = safeFar - safeNear;
   const float width = static_cast<float>(std::max(camera.width, 1u));
   const float height = static_cast<float>(std::max(camera.height, 1u));

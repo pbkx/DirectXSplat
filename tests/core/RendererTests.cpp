@@ -1948,6 +1948,36 @@ TEST_CASE("Renderer drops pending projection histograms when a queued frame disa
   REQUIRE(harness.renderer().DestroyUploadedScene(sceneHandle).ok);
 }
 
+TEST_CASE("Renderer applies the screen radius threshold to coincident splats") {
+  RendererConfig config{};
+  config.cullScreenRadius = 8.0f;
+  RenderHarness harness;
+  const Status init = harness.Initialize(config);
+  REQUIRE_MESSAGE(init.ok, init.message);
+
+  Scene scene{};
+  GaussianSet set{};
+  set.scalingModifier = 2.0f;
+  set.gaussians.push_back(MakeGaussian({0.0f, 0.0f, 10.0f}, 1.0f, 0.0f, 0.0f));
+  set.gaussians.front().scale = {0.001f, 0.001f, 0.001f};
+  set.gaussians.push_back(MakeGaussian({0.0f, 0.0f, 10.0f}, 0.0f, 1.0f, 0.0f));
+  scene.splatSets.push_back(std::move(set));
+
+  UploadedSceneHandle sceneHandle{};
+  REQUIRE(harness.renderer().CreateUploadedScene(scene, sceneHandle).ok);
+  RenderInput input = MakeRenderInput(64, 64);
+  input.settings.gaussianScalingModifier = 1.0f;
+  RenderPreparationResult preparation{};
+  REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, harness.FrameContext(), &preparation).ok);
+  CHECK(preparation.stats.residentGaussians == 0u);
+  CHECK(preparation.stats.streamedUploads == 0u);
+
+  input.settings.gaussianScalingModifier = 2.0f;
+  REQUIRE(harness.renderer().PrepareSceneForRender(sceneHandle, input, harness.FrameContext(), &preparation).ok);
+  CHECK(preparation.stats.residentGaussians == 2u);
+  CHECK(preparation.stats.streamedUploads == 1u);
+}
+
 TEST_CASE("Renderer prepares negative view-space Z residency") {
   RenderHarness harness;
   const Status init = harness.Initialize();

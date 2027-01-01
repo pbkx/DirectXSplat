@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <cmath>
+#include <limits>
 
 #include "api/CameraSetInternal.h"
 #include "app/CameraPathAnimator.h"
@@ -113,6 +114,43 @@ TEST_CASE("Interpolated pose is finite") {
     CHECK(animator.Evaluate(state));
     CHECK(Finite(state));
   }
+}
+
+TEST_CASE("Viewer and camera projections keep distant points and respect explicit far planes") {
+  directxsplat::CameraController controller;
+  const auto camera = MakeCamera(0.0f, 0.0f, 0.0f);
+  const directxsplat::DrawOptions options{};
+  CHECK(controller.State().farPlane == options.farPlane);
+
+  auto depth = [](const directxsplat::Mat4& projection, float distance) {
+    const auto clip = directxsplat::Mul(projection, directxsplat::Vec4{0.0f, 0.0f, distance, 1.0f});
+    return clip.z / clip.w;
+  };
+  const auto draw = directxsplat::CameraRenderStateFromCameraParams(camera, options.nearPlane, options.farPlane);
+  for (const auto& projection : {controller.ProjectionMatrix(), draw.proj}) {
+    float previous = 0.0f;
+    for (float distance : {1.0f, 1.0e3f, 1.0e6f, 1.0e9f}) {
+      CAPTURE(distance);
+      const float z = depth(projection, distance);
+      CHECK(z > 0.0f);
+      CHECK(z >= previous);
+      CHECK(z <= 1.0f);
+      previous = z;
+    }
+  }
+
+  auto state = controller.State();
+  state.farPlane = 100.0f;
+  controller.SetState(state);
+  const auto clipped = directxsplat::CameraRenderStateFromCameraParams(camera, options.nearPlane, state.farPlane);
+  CHECK(depth(controller.ProjectionMatrix(), 101.0f) > 1.0f);
+  CHECK(depth(clipped.proj, 101.0f) > 1.0f);
+
+  state.farPlane = std::numeric_limits<float>::quiet_NaN();
+  controller.SetState(state);
+  CHECK(controller.State().farPlane == options.farPlane);
+  const auto fallback = directxsplat::CameraRenderStateFromCameraParams(camera, options.nearPlane, state.farPlane);
+  CHECK(depth(fallback.proj, 1.0e9f) <= 1.0f);
 }
 
 TEST_CASE("Camera snap uses default viewer fov") {

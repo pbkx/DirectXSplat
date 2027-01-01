@@ -1,5 +1,6 @@
 #include "renderer/Renderer.h"
 
+#include "renderer/GpuDataPacking.h"
 #include "renderer/RendererLimits.h"
 #include "renderer/raster/GaussianRasterPipeline.h"
 
@@ -452,6 +453,7 @@ uint64_t MakeResidencyInputSignature(const RenderInput& input) {
   hash = HashCombine(hash, HashBytes(&input.viewportWidth, sizeof(input.viewportWidth)));
   hash = HashCombine(hash, HashBytes(&input.viewportHeight, sizeof(input.viewportHeight)));
   hash = HashCombine(hash, HashBytes(&input.nearPlane, sizeof(input.nearPlane)));
+  hash = HashCombine(hash, HashBytes(&input.settings.gaussianScalingModifier, sizeof(input.settings.gaussianScalingModifier)));
   hash = HashCombine(hash, HashBytes(&input.settings.splatBudget, sizeof(input.settings.splatBudget)));
   hash = HashCombine(hash, HashBytes(&input.settings.lodHysteresis, sizeof(input.settings.lodHysteresis)));
   hash = HashCombine(hash, HashBytes(&input.settings.fastCulling, sizeof(input.settings.fastCulling)));
@@ -491,6 +493,7 @@ class Renderer::Impl {
     Aabb bounds{};
     Vec3 center{};
     float radius = 0.0f;
+    float maxSplatScale = 0.0f;
     bool visible = true;
     bool resident = false;
     int residentLod = -1;
@@ -555,6 +558,7 @@ class Renderer::Impl {
     std::array<uint32_t, 3> lodCounts{};
     Vec3 center{};
     float radius = 0.0f;
+    float splatRadius = 0.0f;
     bool visible = true;
     bool resident = false;
     int residentLod = -1;
@@ -672,7 +676,14 @@ class Renderer::Impl {
     }
     chunk.bounds = ValidBounds(chunk.lods[0]);
     chunk.center = chunk.bounds.valid ? ComputeAabbCenter(chunk.bounds) : Vec3{};
-    chunk.radius = chunk.bounds.valid ? std::max(ComputeAabbRadius(chunk.bounds), 1e-3f) : 0.0f;
+    chunk.radius = chunk.bounds.valid ? ComputeAabbRadius(chunk.bounds) : 0.0f;
+    if (chunk.bounds.valid && chunk.radius == 0.0f) {
+      using renderer_internal::DecodeScaleValue;
+      for (const Gaussian& g : source.gaussians) {
+        chunk.maxSplatScale = std::max({chunk.maxSplatScale, DecodeScaleValue(g.scale.x),
+                                       DecodeScaleValue(g.scale.y), DecodeScaleValue(g.scale.z)});
+      }
+    }
     chunk.visible = source.visible;
     return chunk;
   }
@@ -702,7 +713,7 @@ class Renderer::Impl {
     }
     residency.nodes[static_cast<size_t>(nodeIndex)].bounds = bounds;
     residency.nodes[static_cast<size_t>(nodeIndex)].center = bounds.valid ? ComputeAabbCenter(bounds) : Vec3{};
-    residency.nodes[static_cast<size_t>(nodeIndex)].radius = bounds.valid ? std::max(ComputeAabbRadius(bounds), 1e-3f) : 0.0f;
+    residency.nodes[static_cast<size_t>(nodeIndex)].radius = bounds.valid ? ComputeAabbRadius(bounds) : 0.0f;
 
     if (residency.nodes[static_cast<size_t>(nodeIndex)].chunkCount <= kHierarchyLeafGroupTarget) {
       return nodeIndex;
@@ -728,7 +739,7 @@ class Renderer::Impl {
             : Vec3{};
     residency.nodes[static_cast<size_t>(nodeIndex)].radius =
         residency.nodes[static_cast<size_t>(nodeIndex)].bounds.valid
-            ? std::max(ComputeAabbRadius(residency.nodes[static_cast<size_t>(nodeIndex)].bounds), 1e-3f)
+            ? ComputeAabbRadius(residency.nodes[static_cast<size_t>(nodeIndex)].bounds)
             : 0.0f;
     return nodeIndex;
   }
@@ -809,12 +820,16 @@ class Renderer::Impl {
                        std::vector<float>& chunkScreenRadii) const {
     for (uint32_t i = node.firstChunk; i < node.firstChunk + node.chunkCount; ++i) {
       const ResidencyPlanChunk& chunk = snapshot.chunks[static_cast<size_t>(i)];
-      if (!chunk.visible || chunk.radius <= 0.0f || chunk.lodCounts[0] == 0) {
+      if (!chunk.visible || chunk.lodCounts[0] == 0) {
         continue;
       }
       const float screenRadius = ScreenRadiusForChunk(chunk.center, chunk.radius, input);
       if (screenRadius < config.cullScreenRadius) {
-        continue;
+        // Coincident centers give no size estimate. Use splat support for culling only, keeping LOD unchanged.
+        if (screenRadius == 0.0f || chunk.splatRadius == 0.0f ||
+            ScreenRadiusForChunk(chunk.center, chunk.splatRadius, input) < config.cullScreenRadius) {
+          continue;
+        }
       }
       const int preferred = snapshot.totalCpuGaussians <= kFullResolutionSceneLimit
                                  ? 0
@@ -853,7 +868,7 @@ class Renderer::Impl {
     }
     const ResidencyNode& node = snapshot.nodes[static_cast<size_t>(nodeIndex)];
     const float nodeScreenRadius = ScreenRadiusForChunk(node.center, node.radius, input);
-    if (nodeScreenRadius < config.cullScreenRadius) {
+    if (nodeScreenRadius < config.cullScreenRadius && (node.radius > 0.0f || nodeScreenRadius == 0.0f)) {
       return;
     }
 
@@ -2562,7 +2577,11 @@ class Renderer::Impl {
           planChunk.lodCounts = chunk.lodCounts;
           planChunk.center = chunk.center;
           planChunk.radius = chunk.radius;
-          planChunk.visible = chunk.visible;
+          if (chunk.maxSplatScale > 0.0f) {
+            const float scale = std::max(0.01f, input.settings.gaussianScalingModifier) * chunk.lods[0].scalingModifier;
+            planChunk.splatRadius = std::sqrt(8.0f) * std::max(chunk.maxSplatScale * std::max(scale, 1e-4f), 1e-4f);
+          }
+          planChunk.visible = chunk.visible && chunk.bounds.valid;
           planChunk.resident = chunk.resident;
           planChunk.residentLod = chunk.residentLod;
           planChunk.lastUsedFrame = chunk.lastUsedFrame;

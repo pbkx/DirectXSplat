@@ -20,7 +20,7 @@ enum class NavigatorMode {
 
 inline constexpr float kDefaultCameraFovYRadians = 1.0471975512f;
 inline constexpr float kDefaultCameraNearPlane = 0.01f;
-inline constexpr float kDefaultCameraFarPlane = 100.0f;
+inline constexpr float kDefaultCameraFarPlane = DrawOptions{}.farPlane;
 
 struct CameraState {
   Vec3 position{0.0f, 0.0f, 0.0f};
@@ -48,6 +48,7 @@ class CameraController {
   CameraController();
 
   void SetViewport(uint32_t width, uint32_t height);
+  void SetClipPlanes(float nearPlane, float farPlane);
   void SetState(const CameraState& state);
   const CameraState& State() const;
   bool HasMatrixOverride() const;

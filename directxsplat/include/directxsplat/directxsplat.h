@@ -44,7 +44,7 @@ struct DrawOptions {
   uint32_t width = 1600;
   uint32_t height = 900;
   float nearPlane = 0.1f;
-  float farPlane = 5000.0f;
+  float farPlane = 1.0e10f;
   float background[3] = {0.0f, 0.0f, 0.0f};
   bool antialiasing = true;
   float antialiasingStrength = 1.0f;
