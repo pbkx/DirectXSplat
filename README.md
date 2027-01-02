@@ -90,7 +90,7 @@ cmake --build build-lib --config Release --target directxsplat
 
 ## Use From CMake
 
-Fetch the `v0.1.2` release:
+Fetch the `v0.1.3` release:
 
 ```cmake
 include(FetchContent)
@@ -98,7 +98,7 @@ include(FetchContent)
 FetchContent_Declare(
   DirectXSplat
   GIT_REPOSITORY https://github.com/pbkx/DirectXSplat.git
-  GIT_TAG v0.1.2
+  GIT_TAG v0.1.3
 )
 FetchContent_MakeAvailable(DirectXSplat)
 
